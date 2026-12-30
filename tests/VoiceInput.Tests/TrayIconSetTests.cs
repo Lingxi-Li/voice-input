@@ -7,19 +7,21 @@ namespace VoiceInput.Tests;
 public sealed class TrayIconSetTests
 {
     [Fact]
-    public void StatusPalette_MatchesNarratorColors()
+    public void StatusPalette_MatchesNarratorColors_AndMergesActiveStatesToGreen()
     {
         Assert.Equal(Color.FromArgb(0, 120, 212), TrayIconSet.ReadyBackgroundColor);
-        Assert.Equal(Color.FromArgb(22, 163, 74), TrayIconSet.RecordingBackgroundColor);
+        Assert.Equal(Color.FromArgb(22, 163, 74), TrayIconSet.ActiveBackgroundColor);
         Assert.Equal(Color.FromArgb(217, 119, 6), TrayIconSet.StartingBackgroundColor);
-        Assert.Equal(Color.FromArgb(217, 119, 6), TrayIconSet.ProcessingBackgroundColor);
         Assert.Equal(Color.FromArgb(220, 38, 38), TrayIconSet.ErrorBackgroundColor);
         Assert.Equal(Color.FromArgb(100, 116, 139), TrayIconSet.StoppedBackgroundColor);
 
         Assert.Equal(TrayIconSet.ReadyBackgroundColor, TrayIconSet.GetBackgroundColor(TrayStatus.Ready));
-        Assert.Equal(TrayIconSet.RecordingBackgroundColor, TrayIconSet.GetBackgroundColor(TrayStatus.Recording));
+        Assert.Equal(TrayIconSet.ActiveBackgroundColor, TrayIconSet.GetBackgroundColor(TrayStatus.Recording));
+        Assert.Equal(TrayIconSet.ActiveBackgroundColor, TrayIconSet.GetBackgroundColor(TrayStatus.Processing));
+        Assert.Equal(
+            TrayIconSet.GetBackgroundColor(TrayStatus.Recording),
+            TrayIconSet.GetBackgroundColor(TrayStatus.Processing));
         Assert.Equal(TrayIconSet.StartingBackgroundColor, TrayIconSet.GetBackgroundColor(TrayStatus.Starting));
-        Assert.Equal(TrayIconSet.ProcessingBackgroundColor, TrayIconSet.GetBackgroundColor(TrayStatus.Processing));
         Assert.Equal(TrayIconSet.ErrorBackgroundColor, TrayIconSet.GetBackgroundColor(TrayStatus.Error));
         Assert.Equal(TrayIconSet.StoppedBackgroundColor, TrayIconSet.GetBackgroundColor(TrayStatus.Stopped));
     }

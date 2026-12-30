@@ -20,9 +20,9 @@ public enum TrayStatus
 public sealed class TrayIconSet : IDisposable
 {
     internal static readonly Color ReadyBackgroundColor = Color.FromArgb(0, 120, 212);
-    internal static readonly Color RecordingBackgroundColor = Color.FromArgb(22, 163, 74);
+    // Recording and Processing represent one continuous active dictation flow to the user.
+    internal static readonly Color ActiveBackgroundColor = Color.FromArgb(22, 163, 74);
     internal static readonly Color StartingBackgroundColor = Color.FromArgb(217, 119, 6);
-    internal static readonly Color ProcessingBackgroundColor = Color.FromArgb(217, 119, 6);
     internal static readonly Color ErrorBackgroundColor = Color.FromArgb(220, 38, 38);
     internal static readonly Color StoppedBackgroundColor = Color.FromArgb(100, 116, 139);
 
@@ -41,8 +41,7 @@ public sealed class TrayIconSet : IDisposable
     {
         TrayStatus.Starting => StartingBackgroundColor,
         TrayStatus.Ready => ReadyBackgroundColor,
-        TrayStatus.Recording => RecordingBackgroundColor,
-        TrayStatus.Processing => ProcessingBackgroundColor,
+        TrayStatus.Recording or TrayStatus.Processing => ActiveBackgroundColor,
         TrayStatus.Stopped => StoppedBackgroundColor,
         TrayStatus.Error => ErrorBackgroundColor,
         _ => throw new ArgumentOutOfRangeException(nameof(status), status, "Unsupported tray status."),
