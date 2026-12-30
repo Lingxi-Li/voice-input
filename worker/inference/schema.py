@@ -20,6 +20,7 @@ class DecodeResult:
     n_prefill: int = 0
     n_generate: int = 0
     is_aborted: bool = False
+    is_truncated: bool = False
 
 
 @dataclass

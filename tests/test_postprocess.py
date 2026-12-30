@@ -74,10 +74,29 @@ def test_adjust_space_cjk_latin_and_acronyms() -> None:
     assert adjust_space("check the A P I, then check H T T P status") == "check the API, then check HTTP status"
     assert adjust_space("查看Azure A P I Management的状态") == "查看 Azure API Management 的状态"
     assert adjust_space("试一下F P16和F P 32") == "试一下 FP16 和 FP32"
+    assert adjust_space("use F P16 and F P 32") == "use FP16 and FP32"
+    assert adjust_space("A P I 12 34") == "API 12 34"
+    assert adjust_space("check A P I 12 34 and H T T P 404") == "check API 12 34 and HTTP 404"
+    assert adjust_space("打开C O M F Y和A S R模型") == "打开 COMFY 和 ASR 模型"
+    assert adjust_space("调用A P I和H T T P接口") == "调用 API 和 HTTP 接口"
+    assert adjust_space("测试千问3A S R和克劳德。") == "测试千问 3ASR 和克劳德。"
     # Preserve standalone technical tokens and non-3+ uppercase pairs.
     assert adjust_space("compare A B C# and A B C++ versions") == "compare A B C# and A B C++ versions"
     assert adjust_space("check TCP/I P V and A P I, please") == "check TCP/I P V and API, please"
     assert adjust_space("100%的安全") == "100%的安全"
+    # Never merge ordinary English phrases or separate numbers.
+    assert adjust_space("这是 a test 测试") == "这是 a test 测试"
+    assert adjust_space("修复 a bug 问题") == "修复 a bug 问题"
+    assert adjust_space("选择 a 1 选项") == "选择 a 1 选项"
+    assert adjust_space("使用 a GPU 加速") == "使用 a GPU 加速"
+    assert adjust_space("这是 A test 用例") == "这是 A test 用例"
+    assert adjust_space("我说 I am 测试") == "我说 I am 测试"
+    assert adjust_space("我说 I think 测试") == "我说 I think 测试"
+    assert adjust_space("我说 I have 测试") == "我说 I have 测试"
+    assert adjust_space("我说 I will 测试") == "我说 I will 测试"
+    assert adjust_space("输入 12 34 即可") == "输入 12 34 即可"
+    assert adjust_space("输入12 34即可") == "输入12 34即可"
+    assert adjust_space("编号 1 2 3 完成") == "编号 1 2 3 完成"
 
 
 def test_zhconv_simplified_normalization() -> None:

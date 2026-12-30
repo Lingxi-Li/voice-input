@@ -408,7 +408,6 @@ def _bind_llama_lib(lib_dir: Path) -> None:
     llama_sampler_init_penalties = llama.llama_sampler_init_penalties
     llama_sampler_init_penalties.argtypes = [
         ctypes.c_int32,
-        ctypes.c_int32,
         ctypes.c_float,
         ctypes.c_float,
         ctypes.c_float,
@@ -689,7 +688,7 @@ class LlamaSampler:
         if repeat_penalty != 1.0 or frequency_penalty != 0.0 or presence_penalty != 0.0:
             llama_sampler_chain_add(
                 self.ptr,
-                llama_sampler_init_penalties(n_vocab, penalty_last_n, repeat_penalty, frequency_penalty, presence_penalty),
+                llama_sampler_init_penalties(penalty_last_n, repeat_penalty, frequency_penalty, presence_penalty),
             )
 
         if temperature > 0:

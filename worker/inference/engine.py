@@ -49,7 +49,7 @@ class Qwen3ASREngine:
 
         audio_embd, _enc_time = self._engine.encoder.encode(audio)
         mapped_lang = get_qwen_language(language) if language else None
-        full_embd = self._engine.build_prompt_embd(
+        full_embd, expect_language_header = self._engine.build_prompt_embd(
             audio_embd=audio_embd,
             prefix_text="",
             context=context,
@@ -57,8 +57,7 @@ class Qwen3ASREngine:
         )
         decode_res = self._engine.safe_decode(
             full_embd,
-            rollback_num=5,
-            is_last_chunk=True,
+            expect_language_header=expect_language_header,
             temperature=temperature,
         )
         return decode_res.text

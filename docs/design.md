@@ -68,11 +68,11 @@ The application uses a strict two-process architecture communicating over a loca
 ### 3.2 WASAPI Audio Capture
 
 - Keep shared-mode, event-driven WASAPI capture open so speech is captured immediately upon KeyDown without device-open latency.
-- First attempt initialization with `AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` targeting `16kHz / Mono / float32`; if unsupported by the driver, fall back to the device mix format followed by a stateful anti-aliased resampler.
+- First attempt initialization with `AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` targeting `16kHz / Mono / float32`; if unsupported by the driver, fall back to the device mix format followed by a stateful anti-aliased resampler serialized under the session lock with clean filter-state resets across armed staging, recording handoff, cancellation, and finish flushing.
 - Drain and release all WASAPI capture packets even while idle without copying or enqueueing them.
 - During recording, use packet QPC timestamps to handle start/end boundaries, honor `AUDCLNT_BUFFERFLAGS_SILENT`, recover from stream glitches or invalidated devices, and subscribe to `IMMNotificationClient` to follow default input device changes and hot-plug events.
 - Fix the legacy `recorder.py` dropped-chunk bug when first crossing the `0.3s` threshold by flushing both the `0..0.3s` buffer and the current audio chunk together.
-- Once past the threshold, stream `AUDIO_CHUNK` frames every 100–200ms and flush any remaining samples immediately before sending `FINAL` on KeyUp.
+- Once past the threshold, stream `AUDIO_CHUNK` frames every 100–200ms and on KeyUp wait up to a `45 ms` packet-drain grace (`75 ms` backup safety timeout, with zero added delay once the target QPC end timestamp has arrived) before flushing remaining samples and sending `FINAL`.
 
 ### 3.3 Foreground Window Detection & Text Injection
 
@@ -113,8 +113,12 @@ The application uses a strict two-process architecture communicating over a loca
 
 ### 5.2 Segmentation & Qwen3-ASR Inference
 
-- Own long-audio segmentation exclusively in the worker: with `seg_duration = 60s` and `seg_overlap = 4s`, trigger decoding of the leading `64s` whenever buffered audio reaches `68s` (`seg_duration + 2 * seg_overlap`) and advance by `60s`, guaranteeing at least an `8s` remaining tail while staying under the `chunk_size = 80s` truncation limit.
-- Reuse the `Qwen3-ASR-1.7B` inference pipeline: ONNX Encoder on CPU, GGUF LLM Decoder on Vulkan GPU, `n_ctx = 2048`, initial greedy decoding (`temperature = 0.0`), 4-round repetition-loop abort and temperature retry (`+0.3`), and Chinese intra-sentence punctuation (`，、；：`) logit bias of `-2.5`.
+- Own long-audio segmentation exclusively in the worker: with `seg_duration = 60s` and `seg_overlap = 4s`, trigger decoding of the leading `64s` whenever buffered audio reaches `68s` (`seg_duration + 2 * seg_overlap`) and advance by `60s`, guaranteeing at least an `8s` remaining tail while validating `seg_duration + 2 * seg_overlap <= model.chunk_size` (`80s`) so pre-trigger final segments can never be silently truncated.
+- Run `Qwen3-ASR-1.7B` inference with ONNX Encoder on CPU and GGUF LLM Decoder on Vulkan GPU (`n_ctx = 2048`, `n_batch = min(4096, n_ctx)`, 4-argument b10621 `llama_sampler_init_penalties` ABI):
+  - `FastWhisperMel` sanitizes non-finite samples, normalizes only waveforms whose peak exceeds `1.0`, slices STFT frames to `len(audio) // hop_length` before `log10` and `max()` to match HuggingFace `WhisperFeatureExtractor`, and safely handles ultra-short arrays.
+  - `QwenAudioEncoder` applies the official 8-second (`104`-token, `n_window = 50`, `n_window_infer = 800`) block-diagonal attention mask (`-10000.0` outside diagonal blocks, keeping padded DML query rows non-empty so softmax never yields NaN).
+  - `QwenASRInternalEngine` strictly validates all required special and structural tokens at startup, formats prompts in official ChatML (empty system body when `context` is empty, `\n` after both `<|im_end|>` markers, `<|im_start|>assistant\n` for `language="auto"` vs `language <Lang><asr_text>` for forced languages), withholds Chinese intra-sentence punctuation (`，、；：`, `-2.5`) logit bias until `<asr_text>` is emitted in auto-language mode, and strips auto-language headers cleanly per segment before `merge_by_text`.
+  - Decoding enforces dual EOS (`<|im_end|>` and `<|endoftext|>`), context-capacity preflight with dynamic `max_new_tokens = min(1024, n_ctx - total_len)` and privacy-safe truncation warnings, immediate token decoding without rollback lag, and short-token plus 4..16-token phrase repetition detection with 4-attempt retries (attempt 0 greedy `temperature = 0.0`, retries at `temperature = 0.2 / 0.4 / 0.6`, `top_k = 40`, `top_p = 0.85`).
 - Startup warmup: run one short silent clip through the full Encoder, Decoder, and post-processing pipeline before emitting `READY` so the first real utterance has low latency.
 - Optional tuning candidates (adopt only after benchmarking confirms no latency or accuracy regression): constraining `OPENBLAS_NUM_THREADS`, reusing `LlamaBatch` (preserving its 4-plane M-RoPE position buffer), and testing `n_ubatch` sizes.
 
@@ -123,7 +127,7 @@ The application uses a strict two-process architecture communicating over a loca
 1. For each decoded segment, strip `@@`, collapse consecutive whitespace, and merge into the session text via `merge_by_text`.
 2. On `FINAL`, after all segments are merged, execute final formatting in exact order:
    - `chinese_to_num` (`chinese_itn`)
-   - `adjust_space` (preserving uppercase acronym handling)
+   - `adjust_space` (merging fragmented uppercase acronyms and uppercase+digit tech tokens such as `A P I`, `F P16`, `F P 32`, and `3A S R` while preserving separate digit sequences like `12 34` and ordinary English phrases like `a test`, `I am`, and `I think`)
    - `zhconv_convert(text, 'zh-hans')`
    - `PhonemeCorrector` phoneme RAG substitution (preserving `hot_thresh = 0.85` and `hot_similar = 0.6`, which affects coarse candidate filtering, along with `|` aliases and `~~~` blacklists)
 3. Fork into two output strings while preserving standalone single punctuation characters (matching legacy `(?<=.)[trash_punc]$` so a lone `。` is not erased to empty):
@@ -149,7 +153,7 @@ The application uses a strict two-process architecture communicating over a loca
 
 Port and strip unused dependencies from `C:\personal\repos\CapsWriter-Offline` (baseline commit `124aa3f`, MIT License, `Copyright (c) 2026 Haujet Zhao`), retaining upstream license and copyright notices:
 
-- Inference core: `core/server/engines/qwen_asr_gguf/inference/encoder.py`, `core/server/engines/qwen_asr_gguf/inference/asr.py`, `core/server/engines/qwen_asr_gguf/inference/schema.py`, `core/server/engines/qwen_asr_gguf/asr_engine.py`, `core/server/engines/language.py`, and `core/server/engines/llama/llama.py`.
+- Inference core: `core/server/engines/qwen_asr_gguf/inference/encoder.py`, `core/server/engines/qwen_asr_gguf/inference/asr.py`, `core/server/engines/qwen_asr_gguf/inference/schema.py`, `core/server/engines/qwen_asr_gguf/asr_engine.py`, `core/server/engines/language.py`, and `core/server/engines/qwen_asr_gguf/inference/llama.py` (authoritative 4-argument b10621 `llama_sampler_init_penalties` ABI).
 - Segment merging: `core/server/merger/text_merger.py` and `core/constants.py` (punctuation constants).
 - Chinese formatting: `core/tools/chinese_itn/`, `core/tools/format_tools.py`, and `core/tools/zhconv/`.
 - Hotwords and rules: `core/client/hotword/hot_phoneme.py`, `core/client/hotword/hot_rule.py`, `core/client/hotword/algo_phoneme.py`, `core/client/hotword/algo_calc.py`, `core/client/hotword/rag_fast.py`, and `core/client/hotword/rag_fast_batch.py`.

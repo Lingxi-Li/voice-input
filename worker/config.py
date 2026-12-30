@@ -97,8 +97,8 @@ def load_config(config_path: str | Path) -> WorkerConfig:
         n_ctx=int(model_raw.get("n_ctx", 2048)),
         chunk_size=float(model_raw.get("chunk_size", 80.0)),
         punctuation_logit_bias=float(model_raw.get("punctuation_logit_bias", -2.5)),
-        context=str(model_raw.get("context", "")),
-        language=str(model_raw.get("language", "auto")),
+        context=str(model_raw.get("context") or ""),
+        language=str(model_raw.get("language") or "auto"),
     )
 
     runtime = RuntimeConfig(
@@ -111,9 +111,9 @@ def load_config(config_path: str | Path) -> WorkerConfig:
     seg_overlap = float(seg_raw.get("seg_overlap_sec", 4.0))
     if seg_duration <= 0 or seg_overlap < 0:
         raise ValueError("Invalid segmentation configuration: seg_duration_sec must be > 0 and seg_overlap_sec >= 0")
-    if seg_duration + seg_overlap > model.chunk_size:
+    if seg_duration + 2.0 * seg_overlap > model.chunk_size:
         raise ValueError(
-            "Invalid segmentation configuration: seg_duration_sec + seg_overlap_sec must not exceed model.chunk_size"
+            "Invalid segmentation configuration: seg_duration_sec + 2 * seg_overlap_sec must not exceed model.chunk_size"
         )
 
     segmentation = SegmentationConfig(

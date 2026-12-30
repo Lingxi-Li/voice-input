@@ -97,8 +97,22 @@ class FastWhisperMel:
         return fb.astype(np.float32)
 
     def __call__(self, audio: np.ndarray, dtype=np.float32) -> np.ndarray:
+        wav = np.asarray(audio, dtype=np.float32)
+        if wav.ndim != 1:
+            wav = wav.reshape(-1)
+        wav = np.nan_to_num(wav, nan=0.0, posinf=1.0, neginf=-1.0)
+
+        n_frames_out = wav.shape[-1] // self.hop_length
+        if n_frames_out <= 0:
+            return np.zeros((self.n_mels, 0), dtype=dtype)
+
+        peak = float(np.max(np.abs(wav)))
+        if peak > 1.0:
+            wav = np.clip(wav / peak, -1.0, 1.0)
+
         pad_len = int(self.n_fft // 2)
-        y = np.pad(audio, pad_len, mode="reflect")
+        pad_mode = "reflect" if wav.shape[-1] > pad_len else "constant"
+        y = np.pad(wav, pad_len, mode=pad_mode)
 
         num_frames = 1 + (len(y) - self.n_fft) // self.hop_length
         shape = (self.n_fft, num_frames)
@@ -106,16 +120,46 @@ class FastWhisperMel:
         frames = np.lib.stride_tricks.as_strided(y, shape=shape, strides=strides)
 
         stft_res = np.fft.rfft(frames * self.window[:, np.newaxis], axis=0)
-        magnitudes = np.abs(stft_res) ** 2
+        magnitudes = (np.abs(stft_res) ** 2)[:, :n_frames_out]
         mel_spec = np.dot(self.filters.T, magnitudes)
 
         log_spec = np.log10(np.maximum(mel_spec, 1e-10))
         log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
         log_spec = (log_spec + 4.0) / 4.0
 
-        n_frames_out = audio.shape[-1] // self.hop_length
-        log_spec = log_spec[:, :n_frames_out]
         return log_spec.astype(dtype)
+
+
+# Qwen3-ASR-1.7B config: n_window=50 (100 mel frames = 1s = 13 CNN tokens),
+# n_window_infer=800 (8s = 104 tokens per block-diagonal self-attention window).
+ENCODER_WINDOW_TOKENS = 104
+
+
+def build_encoder_attention_mask(
+    batch: int,
+    seq_len: int,
+    total_len: int,
+    dtype: np.dtype | type = np.float32,
+    window_tokens: int = ENCODER_WINDOW_TOKENS,
+) -> np.ndarray:
+    """Build Qwen3-ASR block-diagonal encoder attention mask with DML padding safety."""
+    if batch <= 0:
+        raise ValueError(f"batch must be positive, got {batch}")
+    if seq_len < 0 or total_len < seq_len:
+        raise ValueError(f"Invalid lengths: seq_len={seq_len}, total_len={total_len}")
+    if window_tokens <= 0:
+        raise ValueError(f"window_tokens must be positive, got {window_tokens}")
+
+    mask = np.full((batch, 1, total_len, total_len), -10000.0, dtype=dtype)
+    for start in range(0, seq_len, window_tokens):
+        end = min(seq_len, start + window_tokens)
+        mask[:, :, start:end, start:end] = 0.0
+
+    # Keep padded query rows non-empty so softmax never sees an all-masked row and produces NaN.
+    if total_len > seq_len:
+        mask[:, :, seq_len:total_len, seq_len:total_len] = 0.0
+
+    return mask
 
 
 def get_feat_extract_output_lengths(input_lengths: int) -> int:
@@ -222,13 +266,19 @@ class QwenAudioEncoder:
         batch, seq_len, _dim = hidden_states.shape
 
         if self.active_dml and seq_len < self.h_target_len:
-            pad_width = self.h_target_len - seq_len
+            total_len = self.h_target_len
+            pad_width = total_len - seq_len
             hidden_input = np.pad(hidden_states, ((0, 0), (0, pad_width), (0, 0)), mode="constant")
-            mask = np.zeros((batch, 1, self.h_target_len, self.h_target_len), dtype=self.input_dtype)
-            mask[:, :, :, seq_len:] = -10000.0
         else:
+            total_len = seq_len
             hidden_input = hidden_states
-            mask = np.zeros((batch, 1, seq_len, seq_len), dtype=self.input_dtype)
+
+        mask = build_encoder_attention_mask(
+            batch=batch,
+            seq_len=seq_len,
+            total_len=total_len,
+            dtype=self.input_dtype,
+        )
 
         audio_embd = self.sess_be.run(
             None,

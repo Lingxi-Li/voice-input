@@ -85,7 +85,7 @@ Completed in Stage 1 (`benchmarks/run_benchmark.py`, 5 repetitions per clip afte
 | `long.pcm` (2-seg merge) | 74.04 | 100% exact match | 25,935.0 / 26,271.2 | **25,403.3 / 25,608.6** | `-2.1%` / `-2.5%` |
 
 - All three clips passed exact dual-output text equivalence against the matched Stage 1 wordlist baseline and stayed well within the `+5%` / `+30 ms` latency target.
-- These Stage 1 side-by-side numbers are a historical matched-wordlist baseline (re-running side-by-side parity against legacy requires supplying matched `--hot-path` / `--hot-rule-path` files); subsequent worker changes are limited to error-recovery state cleanup in `worker/runtime.py`, empty-replacement rule parsing in `worker/postprocess/hotword/hot_rule.py`, and trimming upstream example entries from default `config/hot.txt` and `config/hot-rule.txt` while leaving ASR inference unchanged.
+- These Stage 1 side-by-side numbers are a historical pre-P0/P1 matched-wordlist baseline (re-running side-by-side parity against legacy requires supplying matched `--hot-path` / `--hot-rule-path` files); subsequent ASR accuracy and reliability updates are documented in Section 4.3.
 
 ### 4.2 Stage 3 Unlocked Desktop End-to-End Injection Latency
 
@@ -108,6 +108,19 @@ Replayed deterministic 16 kHz mono float32 PCM fixtures (`benchmarks/samples/sho
 - Named Pipe IPC overhead between worker `final_latency_ms` and C# `FINAL → RESULT` receipt measured `1.2–2.3 ms`.
 - Real-time factor on the unlocked desktop measured `0.18–0.25`, consistent with the historical production range (`0.186–0.297` in `docs/baseline.md`).
 - Also verified `long.pcm` (`74.04 s`, crossing the `68 s` segmentation threshold with `64 s` window / `60 s` hop) through the deployed C# `WorkerManager` produced deterministic merged dual outputs (`text_normal` `374` chars vs `text_stripped` `373` chars).
+
+### 4.3 P0/P1 ASR Accuracy & Reliability Fix Batch Verification
+
+Applied and verified the P0/P1 accuracy and reliability batch across the Python worker and C# WASAPI capture layer:
+
+- **Encoder & Mel alignment**: Added the official 8-second (`104`-token) block-diagonal encoder attention mask (`-10000.0` outside windows, non-empty DML pad blocks), pre-log STFT frame slicing with non-finite and `peak > 1.0` amplitude guards in `FastWhisperMel`, and `seg_duration_sec + 2 * seg_overlap_sec <= model.chunk_size` config validation.
+- **ChatML & decoder reliability**: Enforced strict startup special-token validation, official ChatML prompts (empty default system prompt, `\n` after both `<|im_end|>` markers, auto-language header generation + per-segment `<asr_text>` parsing, header-safe punctuation logit bias), dual EOS (`<|im_end|>` + `<|endoftext|>`), context-capacity preflight with `n_batch <= n_ctx` and dynamic `max_new_tokens <= 1024`, immediate decoding without rollback lag, short-token and 4..16-token phrase repetition detection with bounded retries (`0.2 / 0.4 / 0.6`, `top_k = 40`, `top_p = 0.85`), and the 4-argument b10621 `llama_sampler_init_penalties` ABI.
+- **Post-processing & WASAPI capture**: Fixed `_merge_parts` and `_SPELLED_ACRONYM` in `adjust_space` so ordinary English phrases (`a test`, `I am`, `I think`) and separate numbers (`12 34`, `1 2 3`) are never merged while acronyms (`API`, `HTTP`, `FP16`, `FP32`, `3ASR`) merge cleanly; raised KeyUp WASAPI drain grace to `45 ms` (`75 ms` safety timeout) and serialized fallback `AudioResampler` resets/flushes across armed staging, recording handoff, and cancellation.
+- **Silence and noise hallucination check**: Verified `0` hallucinations (`""` in both `text_normal` and `text_stripped`) across `silence_1.5s`, `silence_5.0s`, `room_noise_2.0s`, `hum_50hz_2.0s`, and `keyclick_2.0s`.
+- **Sample accuracy & Named Pipe worker latency (`FINAL → RESULT`, 5 reps after warmup on `short.pcm` / `medium.pcm`, 1 rep on `long.pcm`)**:
+  - `short.pcm` (`2.76 s`): P50 `647.31 ms` / P95 `679.30 ms`, exact `3ASR` output.
+  - `medium.pcm` (`7.66 s`): P50 `1,311.63 ms` / P95 `1,441.31 ms`.
+  - `long.pcm` (`74.04 s`, 2-segment merge): `12,195.23 ms`; `seg[0]` (`64 s`) corrected `桌面托盘`, `克劳德`, and `欧拉玛` (all preserved in the merged output), and `seg[1]` (`14.04 s`) recovered `Vulkan` (note that `merge_by_text` keeps `seg[0]`'s overlap wording at the 60–64 s join).
 
 ## 5. Lifecycle, Fault Recovery & Privacy Audit
 
