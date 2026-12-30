@@ -1,0 +1,35 @@
+# .NET
+bin/
+obj/
+publish/
+dist/
+*.user
+*.suo
+.vs/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local models, runtime binaries, and logs (root-anchored to avoid ignoring source packages)
+/models/
+/llama/
+/runtime/
+/logs/
+*.onnx
+*.gguf
+*.dll
+*.exe
+*.wav
+*.pcm
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

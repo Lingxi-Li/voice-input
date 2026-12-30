@@ -1,0 +1,25 @@
+# Custom regex replacement rules (one rule per line)
+# Format: <pattern> = <replacement> (separated by = surrounded by spaces)
+# Lines starting with # are comments and ignored.
+# Leading/trailing spaces around both sides are trimmed; use \s in replacement for a literal space.
+
+毫安时     =      mAh
+赫兹      =      Hz
+伏特      =        V
+二、      =        二
+负一      =    -1
+(艾特)\s*(QQ)\s*点\s*            =     @qq.
+(艾特)\s*([一幺]六三)\s*点\s*     =     @163.
+(艾特)\s*(\w+)\s*(点)\s*(\w+)    =     @\2.\4
+欧拉玛   =  Ollama
+\/sil   =   
+\[breath\]  =    
+(^逗号[，。]?)|([，。]?逗号$)       =    ，
+(^句号[，。]?)|([，。]?句号$)       =    。
+(^问号[，。]?)|([，。]?问号$)       =    ？
+(?<=^)[，。]?回车[，。 ]?|(?<=回车)回车[，。 ]?|(?<=回车[，。 ])回车[，。 ]?|[，。]?回车[，。]?(?=回车)|[，。]?回车$ = \n
+
+# Insert spaces between Chinese characters and Arabic numerals (including negative signs and percentages)
+(?<=[\u4e00-\u9fa5])(?=-?\d) = \s
+(?<=\d)(?=[\u4e00-\u9fa5]) = \s
+(?<=\d%)(?=[\u4e00-\u9fa5]) = \s
