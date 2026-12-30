@@ -64,6 +64,14 @@ public sealed class TextOutputDispatcher
                 return true;
             }
 
+            if (status == ClipboardPasteStatus.RestoreFailed)
+            {
+                _logger.Warning(
+                    "TextOutput",
+                    $"Injected {selectedText.Length} chars via paste (app={appLabel}), but failed to restore previous clipboard; skipping typing fallback to avoid duplicate input.");
+                return false;
+            }
+
             // Only fall back to Unicode typing when paste aborted BEFORE any Ctrl+V input was attempted.
             if (status is not (ClipboardPasteStatus.BackupFailed or ClipboardPasteStatus.WriteFailed))
             {

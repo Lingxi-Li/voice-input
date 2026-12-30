@@ -154,7 +154,16 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void OnAudioChunkReady(uint taskId, byte[] pcmBytes)
     {
-        _ = _worker.TrySendAudioChunk(taskId, pcmBytes);
+        if (!_worker.TrySendAudioChunk(taskId, pcmBytes) &&
+            Interlocked.CompareExchange(ref _activeRecordingTaskId, 0, taskId) == taskId)
+        {
+            // Cancel capture asynchronously outside _audioCapture's session lock without affecting newer tasks.
+            _ = Task.Run(() =>
+            {
+                _ = _audioCapture.CancelRecordingForTask(taskId);
+                RefreshTrayStatus();
+            });
+        }
     }
 
     /// <summary>
@@ -248,6 +257,11 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void OnWorkerErrorReceived(uint taskId, ErrorPayload error)
     {
+        if (taskId != 0 && taskId < 0x80000000U &&
+            Interlocked.CompareExchange(ref _activeRecordingTaskId, 0, taskId) == taskId)
+        {
+            _ = _audioCapture.CancelRecordingForTask(taskId);
+        }
         RefreshTrayStatus();
     }
 
@@ -303,7 +317,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                 WorkerState.Stopped => TrayStatus.Stopped,
                 WorkerState.Error => TrayStatus.Error,
                 WorkerState.Ready when !Volatile.Read(ref _audioReady) => TrayStatus.Error,
-                WorkerState.Ready when _keyboardStateMachine.IsRecording => TrayStatus.Recording,
+                WorkerState.Ready when _keyboardStateMachine.IsRecording && Volatile.Read(ref _activeRecordingTaskId) != 0 => TrayStatus.Recording,
                 WorkerState.Ready when _worker.HasPendingProcessing => TrayStatus.Processing,
                 WorkerState.Ready => TrayStatus.Ready,
                 _ => TrayStatus.Error,

@@ -220,6 +220,14 @@ class WorkerRuntime:
         except queue.Full:
             pass
 
+    def _clear_invalidated_active_reader_locked(self) -> None:
+        """Release an invalidated active reader task so a newer task can start cleanly (reader thread only)."""
+        active = self._active_reader_task_id
+        if active is not None and active in self._invalidated_tasks:
+            self._segmenter.cancel(active)
+            self._active_reader_task_id = None
+            self._prune_superseded_invalidated_locked()
+
     def _abort_reader_task(self, task_id: int) -> None:
         """Invalidate and clear reader-side segmenter state if task_id is currently active."""
         self._mark_invalidated(task_id)
@@ -287,10 +295,12 @@ class WorkerRuntime:
         if task_id == 0:
             self._send_error(0, ErrorCode.PROTOCOL_ERROR, "AUDIO_CHUNK requires non-zero task_id")
             return
-        if self._is_invalidated(task_id):
-            return
 
         with self._state_lock:
+            self._clear_invalidated_active_reader_locked()
+            if task_id in self._invalidated_tasks:
+                return
+
             active = self._active_reader_task_id
             if active is None:
                 if task_id <= self._highest_task_id:
@@ -336,11 +346,11 @@ class WorkerRuntime:
             self._send_error(task_id, ErrorCode.PROTOCOL_ERROR, "FINAL payload must be empty")
             return
 
-        if self._is_invalidated(task_id):
-            self._abort_reader_task(task_id)
-            return
-
         with self._state_lock:
+            self._clear_invalidated_active_reader_locked()
+            if task_id in self._invalidated_tasks:
+                return
+
             active = self._active_reader_task_id
             if active is None:
                 if task_id <= self._highest_task_id:
@@ -373,6 +383,7 @@ class WorkerRuntime:
             return
 
         with self._state_lock:
+            self._clear_invalidated_active_reader_locked()
             if task_id > self._highest_task_id:
                 self._highest_task_id = task_id
             self._invalidated_tasks.add(task_id)

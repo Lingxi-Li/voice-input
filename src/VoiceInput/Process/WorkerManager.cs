@@ -22,7 +22,7 @@ public sealed record WorkerResultEvent(uint TaskId, ResultPayload Payload);
 /// </summary>
 public sealed class WorkerManager : IDisposable
 {
-    private const int OutboundQueueCapacity = 128;
+    private const int DefaultOutboundQueueCapacity = 128;
 
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(60);
@@ -30,9 +30,48 @@ public sealed class WorkerManager : IDisposable
     private static readonly TimeSpan ShutdownWriteTimeout = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ReloadTimeout = TimeSpan.FromSeconds(15);
 
+    private sealed class OutboundWakeupSignal : IDisposable
+    {
+        private readonly SemaphoreSlim _sem = new(0, 1);
+        private int _pending;
+        private int _disposed;
+
+        public void Signal()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+            if (Interlocked.Exchange(ref _pending, 1) == 0)
+            {
+                try
+                {
+                    _sem.Release();
+                }
+                catch (ObjectDisposedException) { }
+                catch (SemaphoreFullException) { }
+            }
+        }
+
+        public async Task WaitAsync(CancellationToken ct)
+        {
+            await _sem.WaitAsync(ct).ConfigureAwait(false);
+            Interlocked.Exchange(ref _pending, 0);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _sem.Dispose();
+            }
+        }
+    }
+
     private readonly AppConfig _config;
     private readonly AppLogger _logger;
     private readonly IReadOnlyList<string>? _extraWorkerArgs;
+    private readonly int _outboundQueueCapacity;
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
     private readonly object _stateLock = new();
@@ -42,6 +81,7 @@ public sealed class WorkerManager : IDisposable
     private CancellationTokenSource? _startupCts;
     private CancellationTokenSource? _restartCts;
     private Channel<IpcFrame>? _outboundChannel;
+    private OutboundWakeupSignal? _writerSignal;
     private Task? _writerTask;
     private Task? _readerTask;
     private Task? _monitorTask;
@@ -57,6 +97,9 @@ public sealed class WorkerManager : IDisposable
 
     private readonly HashSet<uint> _pendingFinalTasks = [];
     private readonly HashSet<uint> _invalidatedTasks = [];
+    private readonly HashSet<uint> _emittedChunkTasks = [];
+    private readonly Queue<uint> _pendingCancelQueue = new();
+    private readonly HashSet<uint> _pendingCancelSet = [];
     private TaskCompletionSource<ReadyPayload>? _initialReadyTcs;
     private readonly Dictionary<uint, TaskCompletionSource<ReadyPayload>> _pendingReloads = [];
 
@@ -80,10 +123,20 @@ public sealed class WorkerManager : IDisposable
     }
 
     public WorkerManager(AppConfig config, AppLogger logger, IReadOnlyList<string>? extraWorkerArgs = null)
+        : this(config, logger, extraWorkerArgs, DefaultOutboundQueueCapacity)
+    {
+    }
+
+    internal WorkerManager(
+        AppConfig config,
+        AppLogger logger,
+        IReadOnlyList<string>? extraWorkerArgs,
+        int outboundQueueCapacity)
     {
         _config = config;
         _logger = logger;
         _extraWorkerArgs = extraWorkerArgs;
+        _outboundQueueCapacity = Math.Max(1, outboundQueueCapacity);
     }
 
     public uint AllocateTaskId()
@@ -193,29 +246,44 @@ public sealed class WorkerManager : IDisposable
             return false;
         }
 
-        Channel<IpcFrame>? channel;
+        OutboundWakeupSignal? signal = null;
+        bool enqueued = false;
+        bool saturated = false;
+
         lock (_stateLock)
         {
-            if (_state != WorkerState.Ready || _outboundChannel is null || _invalidatedTasks.Contains(taskId))
+            if (_state != WorkerState.Ready || _outboundChannel is null || _writerSignal is null || _invalidatedTasks.Contains(taskId))
             {
                 return false;
             }
-            channel = _outboundChannel;
+
+            if (_outboundChannel.Writer.TryWrite(new IpcFrame(MsgType.AudioChunk, taskId, pcmBytes)))
+            {
+                _emittedChunkTasks.Add(taskId);
+                signal = _writerSignal;
+                enqueued = true;
+            }
+            else
+            {
+                // Outbound pipe queue is saturated (worker stalled); invalidate task and guarantee a
+                // prioritized CANCEL reaches the worker if any prior chunk for this task was accepted.
+                _invalidatedTasks.Add(taskId);
+                _pendingFinalTasks.Remove(taskId);
+                if (_emittedChunkTasks.Remove(taskId))
+                {
+                    EnqueuePriorityCancelLocked(taskId);
+                    signal = _writerSignal;
+                }
+                saturated = true;
+            }
         }
 
-        if (channel.Writer.TryWrite(new IpcFrame(MsgType.AudioChunk, taskId, pcmBytes)))
+        signal?.Signal();
+        if (saturated)
         {
-            return true;
+            _logger.Warning("WorkerManager", $"Outbound IPC queue full; dropped AUDIO_CHUNK and invalidated task {taskId}.");
         }
-
-        // Outbound pipe queue is saturated (worker stalled); invalidate task cleanly without blocking capture.
-        lock (_stateLock)
-        {
-            _invalidatedTasks.Add(taskId);
-            _pendingFinalTasks.Remove(taskId);
-        }
-        _logger.Warning("WorkerManager", $"Outbound IPC queue full; dropped AUDIO_CHUNK and invalidated task {taskId}.");
-        return false;
+        return enqueued;
     }
 
     public bool TrySendFinal(uint taskId)
@@ -225,29 +293,43 @@ public sealed class WorkerManager : IDisposable
             return false;
         }
 
-        Channel<IpcFrame>? channel;
+        OutboundWakeupSignal? signal = null;
+        bool enqueued = false;
+        bool saturated = false;
+
         lock (_stateLock)
         {
-            if (_state != WorkerState.Ready || _outboundChannel is null || _invalidatedTasks.Contains(taskId))
+            if (_state != WorkerState.Ready || _outboundChannel is null || _writerSignal is null || _invalidatedTasks.Contains(taskId))
             {
                 return false;
             }
-            channel = _outboundChannel;
-            _pendingFinalTasks.Add(taskId);
+
+            if (_outboundChannel.Writer.TryWrite(IpcFrame.Empty(MsgType.Final, taskId)))
+            {
+                _pendingFinalTasks.Add(taskId);
+                _emittedChunkTasks.Remove(taskId);
+                signal = _writerSignal;
+                enqueued = true;
+            }
+            else
+            {
+                _pendingFinalTasks.Remove(taskId);
+                _invalidatedTasks.Add(taskId);
+                if (_emittedChunkTasks.Remove(taskId))
+                {
+                    EnqueuePriorityCancelLocked(taskId);
+                    signal = _writerSignal;
+                }
+                saturated = true;
+            }
         }
 
-        if (channel.Writer.TryWrite(IpcFrame.Empty(MsgType.Final, taskId)))
+        signal?.Signal();
+        if (saturated)
         {
-            return true;
+            _logger.Warning("WorkerManager", $"Outbound IPC queue full; failed to enqueue FINAL for task {taskId}.");
         }
-
-        lock (_stateLock)
-        {
-            _pendingFinalTasks.Remove(taskId);
-            _invalidatedTasks.Add(taskId);
-        }
-        _logger.Warning("WorkerManager", $"Outbound IPC queue full; failed to enqueue FINAL for task {taskId}.");
-        return false;
+        return enqueued;
     }
 
     public bool TrySendCancel(uint taskId)
@@ -257,25 +339,26 @@ public sealed class WorkerManager : IDisposable
             return false;
         }
 
-        Channel<IpcFrame>? channel;
+        OutboundWakeupSignal? signal = null;
         lock (_stateLock)
         {
             _pendingFinalTasks.Remove(taskId);
             _invalidatedTasks.Add(taskId);
-            channel = _state == WorkerState.Ready ? _outboundChannel : null;
+            _emittedChunkTasks.Remove(taskId);
+            if (_state == WorkerState.Ready && _writerSignal is not null)
+            {
+                // Route CANCEL through the unbounded prioritized cancel queue so channel saturation never drops it.
+                EnqueuePriorityCancelLocked(taskId);
+                signal = _writerSignal;
+            }
         }
 
-        if (channel is null)
+        if (signal is null)
         {
             return false;
         }
 
-        if (!channel.Writer.TryWrite(IpcFrame.Empty(MsgType.Cancel, taskId)))
-        {
-            _logger.Warning("WorkerManager", $"Outbound IPC queue full; could not enqueue CANCEL for task {taskId}.");
-            return false;
-        }
-
+        signal.Signal();
         return true;
     }
 
@@ -289,26 +372,23 @@ public sealed class WorkerManager : IDisposable
         }
 
         var tcs = new TaskCompletionSource<ReadyPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Channel<IpcFrame>? channel;
+        OutboundWakeupSignal? signal;
 
         lock (_stateLock)
         {
-            if (_state != WorkerState.Ready || _outboundChannel is null)
+            if (_state != WorkerState.Ready || _outboundChannel is null || _writerSignal is null)
             {
                 throw new InvalidOperationException("Cannot reload hotwords while worker is not ready.");
             }
-            channel = _outboundChannel;
+            if (!_outboundChannel.Writer.TryWrite(IpcFrame.Empty(MsgType.ReloadHotwords, reloadId)))
+            {
+                throw new IOException("Outbound IPC queue is full.");
+            }
             _pendingReloads[reloadId] = tcs;
+            signal = _writerSignal;
         }
 
-        if (!channel.Writer.TryWrite(IpcFrame.Empty(MsgType.ReloadHotwords, reloadId)))
-        {
-            lock (_stateLock)
-            {
-                _pendingReloads.Remove(reloadId);
-            }
-            throw new IOException("Outbound IPC queue is full.");
-        }
+        signal.Signal();
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(ReloadTimeout);
@@ -362,13 +442,14 @@ public sealed class WorkerManager : IDisposable
                 pipeName,
                 _extraWorkerArgs);
 
-            var outboundChannel = Channel.CreateBounded<IpcFrame>(new BoundedChannelOptions(OutboundQueueCapacity)
+            var outboundChannel = Channel.CreateBounded<IpcFrame>(new BoundedChannelOptions(_outboundQueueCapacity)
             {
                 SingleReader = true,
                 SingleWriter = false,
                 FullMode = BoundedChannelFullMode.Wait,
                 AllowSynchronousContinuations = false,
             });
+            var writerSignal = new OutboundWakeupSignal();
 
             lock (_stateLock)
             {
@@ -377,9 +458,9 @@ public sealed class WorkerManager : IDisposable
                 _host = host;
                 _sessionCts = sessionCts;
                 _outboundChannel = outboundChannel;
+                _writerSignal = writerSignal;
                 _initialReadyTcs = readyTcs;
-                _pendingFinalTasks.Clear();
-                _invalidatedTasks.Clear();
+                ClearPerSessionTrackingLocked();
             }
 
             _logger.Info("WorkerManager", $"Worker process started (PID={host.ProcessId}, generation={generation}).");
@@ -403,7 +484,14 @@ public sealed class WorkerManager : IDisposable
             connectLinkedCts.Cancel();
             try { await earlyExitTask.ConfigureAwait(false); } catch { }
 
-            Task writerTask = Task.Run(() => PipeWriterLoopAsync(pipe, outboundChannel.Reader, generation, sessionCts.Token), CancellationToken.None);
+            Task writerTask = Task.Run(
+                () => PipeWriterLoopAsync(
+                    (frame, token) => pipe.WriteFrame(frame, token),
+                    outboundChannel.Reader,
+                    writerSignal,
+                    generation,
+                    sessionCts.Token),
+                CancellationToken.None);
             Task readerTask = Task.Run(() => PipeReaderLoop(pipe, generation, sessionCts.Token), CancellationToken.None);
             Task monitorTask = Task.Run(() => MonitorProcessExitAsync(host, generation, sessionCts.Token), CancellationToken.None);
 
@@ -477,6 +565,7 @@ public sealed class WorkerManager : IDisposable
         WorkerProcessHost? host;
         CancellationTokenSource? sessionCts;
         Channel<IpcFrame>? outboundChannel;
+        OutboundWakeupSignal? writerSignal;
         Task? writerTask;
         Task? readerTask;
         Task? monitorTask;
@@ -488,6 +577,7 @@ public sealed class WorkerManager : IDisposable
             host = _host;
             sessionCts = _sessionCts;
             outboundChannel = _outboundChannel;
+            writerSignal = _writerSignal;
             writerTask = _writerTask;
             readerTask = _readerTask;
             monitorTask = _monitorTask;
@@ -496,11 +586,11 @@ public sealed class WorkerManager : IDisposable
             _host = null;
             _sessionCts = null;
             _outboundChannel = null;
+            _writerSignal = null;
             _writerTask = null;
             _readerTask = null;
             _monitorTask = null;
-            _pendingFinalTasks.Clear();
-            _invalidatedTasks.Clear();
+            ClearPerSessionTrackingLocked();
             FailAllPendingWaitersLocked(new OperationCanceledException("Worker stopped."));
         }
 
@@ -557,6 +647,7 @@ public sealed class WorkerManager : IDisposable
         await AwaitTaskQuietlyAsync(readerTask, 500).ConfigureAwait(false);
         await AwaitTaskQuietlyAsync(monitorTask, 500).ConfigureAwait(false);
 
+        writerSignal?.Dispose();
         host?.Dispose();
         sessionCts?.Dispose();
 
@@ -569,6 +660,7 @@ public sealed class WorkerManager : IDisposable
         WorkerProcessHost? host;
         CancellationTokenSource? sessionCts;
         Channel<IpcFrame>? outboundChannel;
+        OutboundWakeupSignal? writerSignal;
         Task? writerTask;
         Task? readerTask;
         Task? monitorTask;
@@ -580,6 +672,7 @@ public sealed class WorkerManager : IDisposable
             host = _host;
             sessionCts = _sessionCts;
             outboundChannel = _outboundChannel;
+            writerSignal = _writerSignal;
             writerTask = _writerTask;
             readerTask = _readerTask;
             monitorTask = _monitorTask;
@@ -588,11 +681,11 @@ public sealed class WorkerManager : IDisposable
             _host = null;
             _sessionCts = null;
             _outboundChannel = null;
+            _writerSignal = null;
             _writerTask = null;
             _readerTask = null;
             _monitorTask = null;
-            _pendingFinalTasks.Clear();
-            _invalidatedTasks.Clear();
+            ClearPerSessionTrackingLocked();
             FailAllPendingWaitersLocked(new IOException("Worker session terminated."));
         }
 
@@ -610,8 +703,88 @@ public sealed class WorkerManager : IDisposable
         await AwaitTaskQuietlyAsync(readerTask, 500).ConfigureAwait(false);
         await AwaitTaskQuietlyAsync(monitorTask, 500).ConfigureAwait(false);
 
+        writerSignal?.Dispose();
         host?.Dispose();
         sessionCts?.Dispose();
+    }
+
+    private void ClearPerSessionTrackingLocked()
+    {
+        _pendingFinalTasks.Clear();
+        _invalidatedTasks.Clear();
+        _emittedChunkTasks.Clear();
+        _pendingCancelQueue.Clear();
+        _pendingCancelSet.Clear();
+    }
+
+    private void EnqueuePriorityCancelLocked(uint taskId)
+    {
+        if (_pendingCancelSet.Add(taskId))
+        {
+            _pendingCancelQueue.Enqueue(taskId);
+        }
+    }
+
+    private bool TryDequeuePendingCancel(long generation, out uint taskId)
+    {
+        lock (_stateLock)
+        {
+            if (_generation == generation && _pendingCancelQueue.Count > 0)
+            {
+                taskId = _pendingCancelQueue.Dequeue();
+                _pendingCancelSet.Remove(taskId);
+                return true;
+            }
+        }
+
+        taskId = 0;
+        return false;
+    }
+
+    private bool ShouldSkipOutboundFrame(long generation, in IpcFrame frame)
+    {
+        if (frame.Type is not (MsgType.AudioChunk or MsgType.Final))
+        {
+            return false;
+        }
+
+        lock (_stateLock)
+        {
+            return _generation != generation || _invalidatedTasks.Contains(frame.TaskId);
+        }
+    }
+
+    /// <summary>
+    /// Test-only helper attaching a synthetic ready session backed by a custom frame writer
+    /// so deterministic unit tests can exercise outbound queue saturation and prioritized CANCEL delivery.
+    /// </summary>
+    internal long AttachSyntheticWriterSession(Action<IpcFrame, CancellationToken> writeFrame)
+    {
+        var sessionCts = new CancellationTokenSource();
+        var outboundChannel = Channel.CreateBounded<IpcFrame>(new BoundedChannelOptions(_outboundQueueCapacity)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.Wait,
+            AllowSynchronousContinuations = false,
+        });
+        var writerSignal = new OutboundWakeupSignal();
+        long generation;
+
+        lock (_stateLock)
+        {
+            generation = ++_generation;
+            _sessionCts = sessionCts;
+            _outboundChannel = outboundChannel;
+            _writerSignal = writerSignal;
+            ClearPerSessionTrackingLocked();
+            _state = WorkerState.Ready;
+            _writerTask = Task.Run(
+                () => PipeWriterLoopAsync(writeFrame, outboundChannel.Reader, writerSignal, generation, sessionCts.Token),
+                CancellationToken.None);
+        }
+
+        return generation;
     }
 
     private static async Task AwaitTaskQuietlyAsync(Task? task, int timeoutMs)
@@ -631,16 +804,42 @@ public sealed class WorkerManager : IDisposable
     }
 
     private async Task PipeWriterLoopAsync(
-        Win32NamedPipeServer pipe,
+        Action<IpcFrame, CancellationToken> writeFrame,
         ChannelReader<IpcFrame> reader,
+        OutboundWakeupSignal signal,
         long generation,
         CancellationToken ct)
     {
         try
         {
-            await foreach (IpcFrame frame in reader.ReadAllAsync(ct).ConfigureAwait(false))
+            while (!ct.IsCancellationRequested)
             {
-                pipe.WriteFrame(frame, ct);
+                await signal.WaitAsync(ct).ConfigureAwait(false);
+
+                while (TryDequeuePendingCancel(generation, out uint cancelTaskId))
+                {
+                    writeFrame(IpcFrame.Empty(MsgType.Cancel, cancelTaskId), ct);
+                }
+
+                while (reader.TryRead(out IpcFrame frame))
+                {
+                    while (TryDequeuePendingCancel(generation, out uint cancelTaskId))
+                    {
+                        writeFrame(IpcFrame.Empty(MsgType.Cancel, cancelTaskId), ct);
+                    }
+
+                    if (ShouldSkipOutboundFrame(generation, frame))
+                    {
+                        continue;
+                    }
+
+                    writeFrame(frame, ct);
+                }
+
+                while (TryDequeuePendingCancel(generation, out uint cancelTaskId))
+                {
+                    writeFrame(IpcFrame.Empty(MsgType.Cancel, cancelTaskId), ct);
+                }
             }
         }
         catch (OperationCanceledException)
@@ -783,6 +982,7 @@ public sealed class WorkerManager : IDisposable
                         if (frame.TaskId != 0 && frame.TaskId < 0x80000000U)
                         {
                             _pendingFinalTasks.Remove(frame.TaskId);
+                            _emittedChunkTasks.Remove(frame.TaskId);
                             _invalidatedTasks.Add(frame.TaskId);
                         }
                         _pendingReloads.Remove(frame.TaskId, out reloadTcs);

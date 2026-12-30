@@ -143,16 +143,20 @@ public sealed class WasapiAudioCapture : IDisposable
 
     public void ClearArmedCapture()
     {
-        Interlocked.Exchange(ref _armedStartHns, 0);
         lock (_sessionLock)
         {
+            Interlocked.Exchange(ref _armedStartHns, 0);
             _stagedPackets.Clear();
         }
     }
 
+    internal int StagedPacketCount
+    {
+        get { lock (_sessionLock) return _stagedPackets.Count; }
+    }
+
     public void BeginRecording(uint taskId, long startHns)
     {
-        Interlocked.Exchange(ref _armedStartHns, 0);
         TaskCompletionSource<AudioFinishResult>? flushedTcs = null;
         AudioFinishResult? flushedResult = null;
 
@@ -184,6 +188,9 @@ public sealed class WasapiAudioCapture : IDisposable
             _lastPacketEndHns = 0;
             _resampledTimestampInitialized = false;
             _isRecording = true;
+            // Clear the armed hint inside _sessionLock alongside _isRecording = true so the capture
+            // thread never observes both _isRecording == false and _armedStartHns == 0 during handoff.
+            Interlocked.Exchange(ref _armedStartHns, 0);
 
             // Replay any first-syllable packets retained during the hook->dispatch window.
             if (_stagedPackets.Count > 0)
@@ -210,12 +217,45 @@ public sealed class WasapiAudioCapture : IDisposable
 
     public AudioCancelResult CancelRecording()
     {
-        Interlocked.Exchange(ref _armedStartHns, 0);
         TaskCompletionSource<AudioFinishResult>? abandonedTcs;
         AudioCancelResult cancelled;
 
         lock (_sessionLock)
         {
+            Interlocked.Exchange(ref _armedStartHns, 0);
+            _stagedPackets.Clear();
+            _isRecording = false;
+            _activeTaskId = 0;
+            _sessionGeneration++;
+            _pendingFinishEndHns = null;
+            _pendingFinishTaskId = 0;
+            abandonedTcs = _pendingFinishTcs;
+            _pendingFinishTcs = null;
+            cancelled = _sessionBuffer.CancelSession();
+        }
+
+        abandonedTcs?.TrySetResult(new AudioFinishResult(0, 0, false));
+        return cancelled;
+    }
+
+    public AudioCancelResult CancelRecordingForTask(uint expectedTaskId)
+    {
+        if (expectedTaskId == 0)
+        {
+            return new AudioCancelResult(0, false);
+        }
+
+        TaskCompletionSource<AudioFinishResult>? abandonedTcs;
+        AudioCancelResult cancelled;
+
+        lock (_sessionLock)
+        {
+            if (!_isRecording || _activeTaskId != expectedTaskId)
+            {
+                return new AudioCancelResult(0, false);
+            }
+
+            Interlocked.Exchange(ref _armedStartHns, 0);
             _stagedPackets.Clear();
             _isRecording = false;
             _activeTaskId = 0;
@@ -238,12 +278,12 @@ public sealed class WasapiAudioCapture : IDisposable
     /// </summary>
     public Task<AudioFinishResult> FinishRecordingAsync(uint taskId, long endHns)
     {
-        Interlocked.Exchange(ref _armedStartHns, 0);
         var tcs = new TaskCompletionSource<AudioFinishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         long expectedGen;
 
         lock (_sessionLock)
         {
+            Interlocked.Exchange(ref _armedStartHns, 0);
             if (!_isRecording || _activeTaskId != taskId)
             {
                 return Task.FromResult(new AudioFinishResult(0, 0, false));
@@ -710,142 +750,7 @@ public sealed class WasapiAudioCapture : IDisposable
 
             try
             {
-                if (numFrames == 0)
-                {
-                    continue;
-                }
-
-                bool recording;
-                bool resetResampler;
-                long sessionGen;
-                lock (_sessionLock)
-                {
-                    recording = _isRecording;
-                    sessionGen = _sessionGeneration;
-                    resetResampler = _resetResamplerOnNextPacket;
-                    if (resetResampler)
-                    {
-                        _resetResamplerOnNextPacket = false;
-                    }
-                }
-
-                long armedStart = recording ? 0L : Volatile.Read(ref _armedStartHns);
-                if (!recording && armedStart == 0L)
-                {
-                    // Idle path: release immediately with zero copying and zero allocations.
-                    Interlocked.Increment(ref _idlePacketsDrained);
-                    continue;
-                }
-
-                bool isSilent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || dataPtr == IntPtr.Zero;
-                bool tsValid = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) == 0 && qpcPosition > 0;
-                long packetStartHns = tsValid ? unchecked((long)qpcPosition) : 0L;
-                int sourceRate = resampler?.InputFormat.SampleRate ?? AudioSessionBuffer.TargetSampleRate;
-                long packetEndHns = tsValid
-                    ? packetStartHns + (long)numFrames * QpcClock.TicksPerSecond / sourceRate
-                    : 0L;
-
-                // Hook-armed staging path: retain packets spanning KeyDown until BeginRecording arrives.
-                if (!recording)
-                {
-                    long now = QpcClock.GetTimestampHns();
-                    if (now - armedStart > ArmedStagingWindowHns)
-                    {
-                        Interlocked.CompareExchange(ref _armedStartHns, 0, armedStart);
-                        lock (_sessionLock) _stagedPackets.Clear();
-                        continue;
-                    }
-
-                    if (tsValid && packetEndHns <= armedStart)
-                    {
-                        continue;
-                    }
-
-                    StageArmedPacket(dataPtr, (int)numFrames, packetStartHns, isSilent, tsValid, resampler);
-                    continue;
-                }
-
-                if (resetResampler)
-                {
-                    resampler?.Reset();
-                    lock (_sessionLock)
-                    {
-                        if (_sessionGeneration == sessionGen)
-                        {
-                            _resampledTimestampInitialized = false;
-                        }
-                    }
-                }
-
-                if (resampler is null)
-                {
-                    ReadOnlySpan<float> span = isSilent
-                        ? ReadOnlySpan<float>.Empty
-                        : new ReadOnlySpan<float>((void*)dataPtr, (int)numFrames);
-
-                    lock (_sessionLock)
-                    {
-                        if (_isRecording && _sessionGeneration == sessionGen)
-                        {
-                            _sessionBuffer.PushPacket(
-                                span,
-                                (int)numFrames,
-                                packetStartHns,
-                                isSilent,
-                                tsValid,
-                                _onAudioChunk,
-                                _pendingFinishEndHns);
-                            if (packetEndHns > _lastPacketEndHns)
-                            {
-                                _lastPacketEndHns = packetEndHns;
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    // Route both speech and silent frames through the stateful resampler so filter history
-                    // and output sample timestamps remain strictly continuous.
-                    float[] resampled = isSilent
-                        ? resampler.ProcessSilence((int)numFrames)
-                        : resampler.ProcessRaw(dataPtr, (int)numFrames);
-
-                    lock (_sessionLock)
-                    {
-                        if (_isRecording && _sessionGeneration == sessionGen)
-                        {
-                            if (tsValid && !_resampledTimestampInitialized)
-                            {
-                                _resampledOutputStartHns = packetStartHns;
-                                _resampledTimestampInitialized = true;
-                            }
-
-                            if (resampled.Length > 0)
-                            {
-                                long outStartHns = _resampledTimestampInitialized ? _resampledOutputStartHns : 0L;
-                                long outDurationHns = (long)resampled.Length * QpcClock.TicksPerSecond / AudioSessionBuffer.TargetSampleRate;
-                                _sessionBuffer.PushPacket(
-                                    resampled,
-                                    resampled.Length,
-                                    outStartHns,
-                                    isSilent: false,
-                                    timestampValid: _resampledTimestampInitialized,
-                                    _onAudioChunk,
-                                    _pendingFinishEndHns);
-
-                                if (_resampledTimestampInitialized)
-                                {
-                                    _resampledOutputStartHns += outDurationHns;
-                                }
-                            }
-
-                            if (packetEndHns > _lastPacketEndHns)
-                            {
-                                _lastPacketEndHns = packetEndHns;
-                            }
-                        }
-                    }
-                }
+                ProcessCapturedPacket(dataPtr, (int)numFrames, flags, qpcPosition, resampler);
             }
             finally
             {
@@ -854,10 +759,162 @@ public sealed class WasapiAudioCapture : IDisposable
         }
     }
 
-    private unsafe void StageArmedPacket(
+    internal unsafe void ProcessCapturedPacket(
+        IntPtr dataPtr,
+        int numFrames,
+        uint flags,
+        ulong qpcPosition,
+        AudioResampler? resampler)
+    {
+        if (numFrames <= 0)
+        {
+            return;
+        }
+
+        bool recording;
+        long armedStart;
+        bool resetResampler;
+        long sessionGen;
+        lock (_sessionLock)
+        {
+            recording = _isRecording;
+            armedStart = recording ? 0L : Volatile.Read(ref _armedStartHns);
+            sessionGen = _sessionGeneration;
+            resetResampler = _resetResamplerOnNextPacket;
+            if (resetResampler)
+            {
+                _resetResamplerOnNextPacket = false;
+            }
+        }
+
+        if (!recording && armedStart == 0L)
+        {
+            // Idle path: release immediately with zero copying and zero allocations.
+            Interlocked.Increment(ref _idlePacketsDrained);
+            return;
+        }
+
+        bool isSilent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || dataPtr == IntPtr.Zero;
+        bool tsValid = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) == 0 && qpcPosition > 0;
+        long packetStartHns = tsValid ? unchecked((long)qpcPosition) : 0L;
+        int sourceRate = resampler?.InputFormat.SampleRate ?? AudioSessionBuffer.TargetSampleRate;
+        long packetEndHns = tsValid
+            ? packetStartHns + (long)numFrames * QpcClock.TicksPerSecond / sourceRate
+            : 0L;
+
+        // Hook-armed staging path: retain packets spanning KeyDown until BeginRecording arrives.
+        if (!recording)
+        {
+            long now = QpcClock.GetTimestampHns();
+            if (now - armedStart > ArmedStagingWindowHns)
+            {
+                lock (_sessionLock)
+                {
+                    if (!_isRecording && Interlocked.CompareExchange(ref _armedStartHns, 0, armedStart) == armedStart)
+                    {
+                        _stagedPackets.Clear();
+                    }
+                }
+                return;
+            }
+
+            if (tsValid && packetEndHns <= armedStart)
+            {
+                return;
+            }
+
+            StageArmedPacket(dataPtr, numFrames, packetStartHns, packetEndHns, isSilent, tsValid, resampler);
+            return;
+        }
+
+        if (resetResampler)
+        {
+            resampler?.Reset();
+            lock (_sessionLock)
+            {
+                if (_sessionGeneration == sessionGen)
+                {
+                    _resampledTimestampInitialized = false;
+                }
+            }
+        }
+
+        if (resampler is null)
+        {
+            ReadOnlySpan<float> span = isSilent
+                ? ReadOnlySpan<float>.Empty
+                : new ReadOnlySpan<float>((void*)dataPtr, numFrames);
+
+            lock (_sessionLock)
+            {
+                if (_isRecording && _sessionGeneration == sessionGen)
+                {
+                    _sessionBuffer.PushPacket(
+                        span,
+                        numFrames,
+                        packetStartHns,
+                        isSilent,
+                        tsValid,
+                        _onAudioChunk,
+                        _pendingFinishEndHns);
+                    if (packetEndHns > _lastPacketEndHns)
+                    {
+                        _lastPacketEndHns = packetEndHns;
+                    }
+                }
+            }
+        }
+        else
+        {
+            // Route both speech and silent frames through the stateful resampler so filter history
+            // and output sample timestamps remain strictly continuous.
+            float[] resampled = isSilent
+                ? resampler.ProcessSilence(numFrames)
+                : resampler.ProcessRaw(dataPtr, numFrames);
+
+            lock (_sessionLock)
+            {
+                if (_isRecording && _sessionGeneration == sessionGen)
+                {
+                    if (tsValid && !_resampledTimestampInitialized)
+                    {
+                        _resampledOutputStartHns = packetStartHns;
+                        _resampledTimestampInitialized = true;
+                    }
+
+                    if (resampled.Length > 0)
+                    {
+                        long outStartHns = _resampledTimestampInitialized ? _resampledOutputStartHns : 0L;
+                        long outDurationHns = (long)resampled.Length * QpcClock.TicksPerSecond / AudioSessionBuffer.TargetSampleRate;
+                        _sessionBuffer.PushPacket(
+                            resampled,
+                            resampled.Length,
+                            outStartHns,
+                            isSilent: false,
+                            timestampValid: _resampledTimestampInitialized,
+                            _onAudioChunk,
+                            _pendingFinishEndHns);
+
+                        if (_resampledTimestampInitialized)
+                        {
+                            _resampledOutputStartHns += outDurationHns;
+                        }
+                    }
+
+                    if (packetEndHns > _lastPacketEndHns)
+                    {
+                        _lastPacketEndHns = packetEndHns;
+                    }
+                }
+            }
+        }
+    }
+
+    internal unsafe void StageArmedPacket(
         IntPtr dataPtr,
         int numFrames,
         long packetStartHns,
+        long packetEndHns,
         bool isSilent,
         bool tsValid,
         AudioResampler? resampler)
@@ -885,8 +942,48 @@ public sealed class WasapiAudioCapture : IDisposable
         {
             if (_isRecording)
             {
-                // BeginRecording arrived concurrently; push directly into the active session.
-                _sessionBuffer.PushPacket(samples, count, packetStartHns, isSilent, tsValid, _onAudioChunk, _pendingFinishEndHns);
+                // BeginRecording arrived concurrently before StageArmedPacket acquired _sessionLock;
+                // push directly into the active session instead of leaving the packet orphaned in _stagedPackets.
+                if (resampler is not null)
+                {
+                    _resetResamplerOnNextPacket = false;
+                    if (tsValid && !_resampledTimestampInitialized)
+                    {
+                        _resampledOutputStartHns = packetStartHns;
+                        _resampledTimestampInitialized = true;
+                    }
+
+                    long outStartHns = _resampledTimestampInitialized ? _resampledOutputStartHns : 0L;
+                    long outDurationHns = (long)count * QpcClock.TicksPerSecond / AudioSessionBuffer.TargetSampleRate;
+                    _sessionBuffer.PushPacket(
+                        samples,
+                        count,
+                        outStartHns,
+                        isSilent: false,
+                        timestampValid: _resampledTimestampInitialized,
+                        _onAudioChunk,
+                        _pendingFinishEndHns);
+                    if (_resampledTimestampInitialized)
+                    {
+                        _resampledOutputStartHns += outDurationHns;
+                    }
+                }
+                else
+                {
+                    _sessionBuffer.PushPacket(
+                        samples,
+                        count,
+                        packetStartHns,
+                        isSilent,
+                        tsValid,
+                        _onAudioChunk,
+                        _pendingFinishEndHns);
+                }
+
+                if (packetEndHns > _lastPacketEndHns)
+                {
+                    _lastPacketEndHns = packetEndHns;
+                }
                 return;
             }
 

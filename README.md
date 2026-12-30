@@ -57,9 +57,9 @@ pwsh -File scripts\deploy.ps1
 ```
 
 The staged `deploy.ps1` copy inside `dist\voice-input\deploy.ps1` can also be invoked directly from an extracted release folder.
-Optional parameters support overriding the target directory (`-DeployDir`), `llama.cpp` DLL source directory (`-LlamaSourceDir`), model weights directory (`-ModelDir`), and adding a user Startup shortcut (`-CreateStartupShortcut`) without modifying any existing shortcuts.
+Optional parameters support overriding the target directory (`-DeployDir`), `llama.cpp` DLL source directory (`-LlamaSourceDir`), model weights directory (`-ModelDir`), and creating or updating `voice-input.lnk` in the user Startup folder (`-CreateStartupShortcut`) without touching existing `capswriter_*.lnk` shortcuts.
 
-Exit any running legacy `CapsWriter-Offline` client before launching `VoiceInput.exe` or enabling `-CreateStartupShortcut` to avoid duplicate `VK_CAPITAL` hooks and double text injection.
+Exit any running legacy `CapsWriter-Offline` client before launching `VoiceInput.exe`, and disable or remove legacy `capswriter_client.lnk` and `capswriter_server.lnk` Startup shortcuts before enabling `-CreateStartupShortcut` so both tools do not autostart and collide on `VK_CAPITAL` after the next login.
 Launch the deployed two-process app with no console window:
 
 ```powershell

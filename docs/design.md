@@ -46,7 +46,7 @@ The application uses a strict two-process architecture communicating over a loca
 ### Process Lifecycle & Tray Ownership
 
 - Single-instance guard: the C# front-end acquires a named `Mutex` on startup to prevent duplicate instances.
-- Job Object binding: attach `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` at process creation time via `PROC_THREAD_ATTRIBUTE_JOB_LIST` without handle inheritance.
+- Job Object binding: attach `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` at process creation time via `PROC_THREAD_ATTRIBUTE_JOB_LIST` and restrict `CreateProcessW` handle inheritance via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` exclusively to the redirected stdio handles (never inheriting the Job Object or Named Pipe server handles).
 - Tray menu: status indicator, reload hotwords and rules (without restarting the model), restart worker, stop/start worker, open config folder, and exit.
 - Exit semantics: clicking Exit sends `SHUTDOWN` over the Named Pipe so the worker cleanly releases ONNX and Vulkan resources within a 2–3 second timeout before force termination, while the Job Object guarantees immediate OS-level cleanup if the front-end crashes or is killed.
 - Fault recovery: if the worker exits unexpectedly, the front-end restarts it with backoff, updates tray status, and discards in-flight results from stale `TaskId` values.

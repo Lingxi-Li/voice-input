@@ -23,8 +23,10 @@
     in place and never copied.
 
 .PARAMETER CreateStartupShortcut
-    When specified, creates voice-input.lnk in the current user's Startup folder without
-    modifying or removing any existing shortcuts.
+    When specified, creates or updates voice-input.lnk in the current user's Startup folder
+    without touching existing capswriter_*.lnk shortcuts. Disable or remove legacy
+    capswriter_client.lnk / capswriter_server.lnk shortcuts before using this switch to
+    prevent both tools from autostarting and colliding on VK_CAPITAL at login.
 #>
 [CmdletBinding()]
 param(
@@ -404,11 +406,14 @@ $tempConfigPath = '{0}.tmp.{1}' -f $configPath, [Guid]::NewGuid().ToString('N')
 [System.IO.File]::WriteAllText($tempConfigPath, $updatedJson, $utf8NoBom)
 Move-Item -LiteralPath $tempConfigPath -Destination $configPath -Force
 
-# 5. Optionally create user Startup shortcut without touching existing shortcuts.
+# 5. Optionally create or update user Startup shortcut without touching existing capswriter_*.lnk shortcuts.
 $shortcutPath = $null
+$legacyStartupShortcuts = @()
 if ($CreateStartupShortcut) {
     $targetExe = Join-Path $resolvedDeployDir 'VoiceInput.exe'
     $shortcutPath = New-StartupShortcut -TargetExe $targetExe -WorkingDir $resolvedDeployDir
+    $startupDir = [Environment]::GetFolderPath('Startup')
+    $legacyStartupShortcuts = @(Get-ChildItem -LiteralPath $startupDir -Filter 'capswriter_*.lnk' -File -ErrorAction SilentlyContinue)
 }
 
 $launchExe = Join-Path $resolvedDeployDir 'VoiceInput.exe'
@@ -422,5 +427,9 @@ Write-Host ('  Llama DLLs:       {0} ({1} files)' -f $llamaDestDir, $copiedDlls.
 Write-Host "  ModelDir:         $rawModelDir (verified in place)"
 if ($null -ne $shortcutPath) {
     Write-Host "  StartupShortcut:  $shortcutPath"
+    if ($legacyStartupShortcuts.Count -gt 0) {
+        $legacyNames = ($legacyStartupShortcuts | ForEach-Object { $_.Name }) -join ', '
+        Write-Warning "Legacy Startup shortcut(s) still present ($legacyNames) and were left untouched; disable or remove them to prevent VK_CAPITAL hook collisions at next login."
+    }
 }
 Write-Host "  Launch:           $launchExe"

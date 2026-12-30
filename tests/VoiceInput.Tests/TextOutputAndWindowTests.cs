@@ -164,4 +164,68 @@ public sealed class TextOutputAndWindowTests
             if (Directory.Exists(tempLogDir)) Directory.Delete(tempLogDir, recursive: true);
         }
     }
+
+    private sealed class FailingRestoreClipboardBackend : IClipboardBackend
+    {
+        private sealed class DummyScope : IDisposable { public void Dispose() { } }
+        private uint _seq = 1;
+        public IDisposable BeginOwnerScope() => new DummyScope();
+        public bool TryOpenWithRetries(int maxAttempts, int retryDelayMs) => true;
+        public void Close() { }
+        public uint GetSequenceNumber() => _seq;
+        public bool IsOwnerCurrent() => true;
+        public bool TryBackupOpenClipboard(out ClipboardSnapshot? snapshot)
+        {
+            snapshot = new ClipboardSnapshot([new ClipboardEntry(Win32.CF_UNICODETEXT, System.Text.Encoding.Unicode.GetBytes("orig\0"))]);
+            return true;
+        }
+        public bool TrySetTemporaryTextOpenClipboard(string text, out bool clipboardMutated)
+        {
+            clipboardMutated = true;
+            _seq++;
+            return true;
+        }
+        public bool TryRestoreOpenClipboard(ClipboardSnapshot snapshot) => false;
+    }
+
+    [Fact]
+    public void Dispatch_WhenPasteReturnsRestoreFailed_LogsWarningAndDoesNotFallbackToTyping()
+    {
+        string tempLogDir = Path.Combine(Path.GetTempPath(), $"vi_restore_fail_log_{Guid.NewGuid():N}");
+        const string secretText = "DO_NOT_DOUBLE_INJECT_SECRET_123";
+        try
+        {
+            var pasteSender = new FakeInputSender();
+            var typeSender = new FakeInputSender();
+            var window = new FakeWindowProvider(new IntPtr(0x4242), "Notepad.exe");
+            var cfg = new AppConfig.OutputSection
+            {
+                PasteDefault = false,
+                RestoreClipboard = true,
+                PasteApps = ["Notepad.exe"],
+                TrashPuncApps = ["Weixin.exe"],
+            };
+
+            bool ok;
+            using (var logger = new AppLogger(LogLevel.Info, tempLogDir))
+            {
+                var paster = new SafeClipboardPaster(logger, new FailingRestoreClipboardBackend(), pasteSender, openAttempts: 2, openRetryDelayMs: 1, restoreDelayMs: 0);
+                var typer = new KeyboardTextInjector(logger, typeSender);
+                var dispatcher = new TextOutputDispatcher(cfg, logger, window, typer, paster);
+                ok = dispatcher.Dispatch(new ResultPayload { TextNormal = secretText, TextStripped = secretText });
+            }
+
+            Assert.False(ok);
+            Assert.Single(pasteSender.SentBatches); // Ctrl+V was sent once
+            Assert.Empty(typeSender.SentBatches);   // Never fell back to Unicode typing (no double injection!)
+
+            string logText = File.ReadAllText(Path.Combine(tempLogDir, "frontend.log"));
+            Assert.Contains("failed to restore previous clipboard", logText, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(secretText, logText, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempLogDir)) Directory.Delete(tempLogDir, recursive: true);
+        }
+    }
 }

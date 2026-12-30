@@ -7,6 +7,7 @@ namespace VoiceInput.Output;
 public enum ClipboardPasteStatus
 {
     Succeeded,
+    RestoreFailed,
     FocusChanged,
     ClipboardChanged,
     BackupFailed,
@@ -580,49 +581,64 @@ public sealed class SafeClipboardPaster
             {
                 Thread.Sleep(_restoreDelayMs);
             }
-            TryRestoreIfUnchanged(restoreClipboard, backup, sequenceAfterSet);
+            if (!TryRestoreIfUnchanged(restoreClipboard, backup, sequenceAfterSet))
+            {
+                return ClipboardPasteStatus.RestoreFailed;
+            }
         }
 
         return ClipboardPasteStatus.Succeeded;
     }
 
-    private void TryRestoreIfUnchanged(bool restoreClipboard, ClipboardSnapshot? backup, uint expectedSequence)
+    private bool TryRestoreIfUnchanged(bool restoreClipboard, ClipboardSnapshot? backup, uint expectedSequence)
     {
         if (!restoreClipboard || backup is null)
         {
-            return;
+            return true;
         }
 
-        if (_clipboard.GetSequenceNumber() != expectedSequence || !_clipboard.IsOwnerCurrent())
+        for (int attempt = 0; attempt < _openAttempts; attempt++)
         {
-            _logger.Info("ClipboardPaster", "Clipboard sequence changed after paste; skipping restore to preserve newer user content.");
-            return;
-        }
-
-        if (!_clipboard.TryOpenWithRetries(_openAttempts, _openRetryDelayMs))
-        {
-            _logger.Warning("ClipboardPaster", "Could not re-open clipboard for backup restoration.");
-            return;
-        }
-
-        try
-        {
-            // Re-verify sequence number and ownership inside the clipboard lock to avoid race conditions.
             if (_clipboard.GetSequenceNumber() != expectedSequence || !_clipboard.IsOwnerCurrent())
             {
-                _logger.Info("ClipboardPaster", "Clipboard sequence changed before restore lock; preserving newer user content.");
-                return;
+                _logger.Info("ClipboardPaster", "Clipboard sequence changed after paste; skipping restore to preserve newer user content.");
+                return true;
             }
 
-            if (!_clipboard.TryRestoreOpenClipboard(backup))
+            if (!_clipboard.TryOpenWithRetries(1, _openRetryDelayMs))
             {
+                if (attempt + 1 < _openAttempts)
+                {
+                    Thread.Sleep(_openRetryDelayMs);
+                }
+                continue;
+            }
+
+            try
+            {
+                // Re-verify sequence number and ownership inside the clipboard lock to avoid race conditions.
+                if (_clipboard.GetSequenceNumber() != expectedSequence || !_clipboard.IsOwnerCurrent())
+                {
+                    _logger.Info("ClipboardPaster", "Clipboard sequence changed before restore lock; preserving newer user content.");
+                    return true;
+                }
+
+                if (_clipboard.TryRestoreOpenClipboard(backup))
+                {
+                    return true;
+                }
+
                 _logger.Warning("ClipboardPaster", "Failed to restore clipboard backup.");
+                return false;
+            }
+            finally
+            {
+                _clipboard.Close();
             }
         }
-        finally
-        {
-            _clipboard.Close();
-        }
+
+        _logger.Warning("ClipboardPaster", $"Could not re-open clipboard for backup restoration after {_openAttempts} attempts.");
+        return false;
     }
 
     internal static Win32.INPUT[] BuildCtrlVInputs(Func<ushort, ushort> mapToScanCode)

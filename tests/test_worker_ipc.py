@@ -461,6 +461,88 @@ def test_failed_intermediate_segment_invalidates_task_and_hides_exception_text(t
     assert secret_text not in log_text
 
 
+def test_intermediate_inference_error_before_final_does_not_wedge_subsequent_task(tmp_path: Path) -> None:
+    """Verify intermediate INFERENCE_ERROR before FINAL/CANCEL clears active reader state cleanly."""
+
+    class _FailFirstSegmentEngine(_MockASREngine):
+        def transcribe_segment(self, samples, *, context=None, language=None, temperature=0.0) -> str:
+            self.decoded_sample_counts.append(int(samples.size))
+            if len(self.decoded_sample_counts) == 1:
+                raise RuntimeError("intermediate failure")
+            return "新任务正常完成。"
+
+    cfg = _make_test_config(tmp_path, seg_duration=2.0, seg_overlap=0.5)
+    engine = _FailFirstSegmentEngine()
+    server, worker_thread, exit_codes = _start_worker_pair(cfg, engine)
+    try:
+        assert server.read_frame().msg_type is MsgType.READY
+
+        # Send 3.1s for task 1 (>= 3.0s trigger) without sending FINAL(1) or CANCEL(1).
+        trigger_pcm = np.zeros(int(AudioFormat.SAMPLE_RATE * 3.1), dtype=np.float32).tobytes()
+        server.write_frame(Frame(MsgType.AUDIO_CHUNK, task_id=1, payload=trigger_pcm))
+
+        err = server.read_frame()
+        assert err.msg_type is MsgType.ERROR and err.task_id == 1
+        assert decode_json_payload(err.payload)["code"] == ErrorCode.INFERENCE_ERROR
+
+        # Late AUDIO_CHUNK for already-invalidated task 1 must be ignored silently (no PROTOCOL_ERROR).
+        short_pcm = np.zeros(AudioFormat.SAMPLE_RATE // 2, dtype=np.float32).tobytes()
+        server.write_frame(Frame(MsgType.AUDIO_CHUNK, task_id=1, payload=short_pcm))
+
+        # Immediately start task 2 without ever sending FINAL(1) or CANCEL(1).
+        task2_pcm = np.zeros(AudioFormat.SAMPLE_RATE, dtype=np.float32).tobytes()
+        server.write_frame(Frame(MsgType.AUDIO_CHUNK, task_id=2, payload=task2_pcm))
+        server.write_frame(Frame(MsgType.FINAL, task_id=2))
+
+        res2 = server.read_frame()
+        assert res2.msg_type is MsgType.RESULT and res2.task_id == 2
+        assert decode_json_payload(res2.payload)["text_normal"] == "新任务正常完成"
+
+        server.write_frame(Frame(MsgType.SHUTDOWN, task_id=0))
+        worker_thread.join(timeout=5.0)
+        assert exit_codes == [0]
+    finally:
+        server.close()
+
+
+def test_intermediate_error_followed_directly_by_new_task_without_late_frames(tmp_path: Path) -> None:
+    """Verify task 2 starts cleanly even when zero late frames for failed task 1 arrive."""
+
+    class _FailFirstEngine(_MockASREngine):
+        def transcribe_segment(self, samples, *, context=None, language=None, temperature=0.0) -> str:
+            self.decoded_sample_counts.append(int(samples.size))
+            if len(self.decoded_sample_counts) == 1:
+                raise RuntimeError("boom")
+            return "直接恢复。"
+
+    cfg = _make_test_config(tmp_path, seg_duration=2.0, seg_overlap=0.5)
+    engine = _FailFirstEngine()
+    server, worker_thread, exit_codes = _start_worker_pair(cfg, engine)
+    try:
+        assert server.read_frame().msg_type is MsgType.READY
+        trigger_pcm = np.zeros(int(AudioFormat.SAMPLE_RATE * 3.1), dtype=np.float32).tobytes()
+        server.write_frame(Frame(MsgType.AUDIO_CHUNK, task_id=1, payload=trigger_pcm))
+
+        err = server.read_frame()
+        assert err.msg_type is MsgType.ERROR and err.task_id == 1
+        assert decode_json_payload(err.payload)["code"] == ErrorCode.INFERENCE_ERROR
+
+        # Go straight to task 2 with no late chunk/FINAL/CANCEL for task 1.
+        pcm = np.zeros(AudioFormat.SAMPLE_RATE, dtype=np.float32).tobytes()
+        server.write_frame(Frame(MsgType.AUDIO_CHUNK, task_id=2, payload=pcm))
+        server.write_frame(Frame(MsgType.FINAL, task_id=2))
+
+        res2 = server.read_frame()
+        assert res2.msg_type is MsgType.RESULT and res2.task_id == 2
+        assert decode_json_payload(res2.payload)["text_normal"] == "直接恢复"
+
+        server.write_frame(Frame(MsgType.SHUTDOWN, task_id=0))
+        worker_thread.join(timeout=5.0)
+        assert exit_codes == [0]
+    finally:
+        server.close()
+
+
 def test_shutdown_drains_queued_tasks_immediately(tmp_path: Path) -> None:
     cfg = _make_test_config(tmp_path)
     engine = _MockASREngine(responses=["一。", "二。", "三。"], delay_sec=0.25)
