@@ -1,0 +1,57 @@
+{
+  "model": {
+    "dir": "C:\\apps\\CapsWriter-Offline\\models\\Qwen3-ASR\\Qwen3-ASR-1.7B",
+    "encoder_frontend": "qwen3_asr_encoder_frontend.onnx",
+    "encoder_backend": "qwen3_asr_encoder_backend.onnx",
+    "llm_gguf": "qwen3_asr_llm.gguf",
+    "onnx_provider": "CPU",
+    "llm_use_gpu": true,
+    "n_ctx": 2048,
+    "chunk_size": 80.0,
+    "punctuation_logit_bias": -2.5,
+    "context": "",
+    "language": "auto"
+  },
+  "runtime": {
+    "llama_bin_dir": "llama",
+    "python_executable": "",
+    "python_site_packages": ""
+  },
+  "hotkey": {
+    "hold_threshold_sec": 0.3
+  },
+  "segmentation": {
+    "seg_duration_sec": 60.0,
+    "seg_overlap_sec": 4.0
+  },
+  "postprocess": {
+    "format_num": true,
+    "format_spell": true,
+    "traditional_convert": true,
+    "traditional_locale": "zh-hans",
+    "hot_enabled": true,
+    "hot_thresh": 0.85,
+    "hot_similar": 0.6,
+    "hot_rule_enabled": true,
+    "hot_path": "config/hot.txt",
+    "hot_rule_path": "config/hot-rule.txt",
+    "trash_punc": "，。,.",
+    "trash_punc_thresh": 8
+  },
+  "output": {
+    "paste_default": false,
+    "restore_clipboard": true,
+    "paste_apps": [
+      "Weixin.exe",
+      "Telegram.exe",
+      "Notepad.exe"
+    ],
+    "trash_punc_apps": [
+      "Weixin.exe"
+    ]
+  },
+  "logging": {
+    "level": "INFO",
+    "dir": "logs"
+  }
+}

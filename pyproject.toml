@@ -1,0 +1,24 @@
+[project]
+name = "voice-input-worker"
+version = "0.1.0"
+description = "Local offline Qwen3-ASR Python worker for voice-input"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "onnxruntime",
+    "gguf",
+    "pypinyin",
+    "rapidfuzz",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

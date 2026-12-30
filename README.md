@@ -14,19 +14,29 @@ This project extracts only the pure local dictation workflow from `CapsWriter-Of
 
 ```text
 voice-input/
-├── AGENTS.md           # Repository conventions and agent instructions
-├── README.md           # Project overview
+├── AGENTS.md               # Repository conventions and agent instructions
+├── LICENSE                 # MIT license with upstream copyright attribution
+├── THIRD_PARTY_NOTICES.md  # Full MIT license texts for ported upstream components
+├── README.md               # Project overview
+├── pyproject.toml          # uv project with 5 top-level runtime dependencies
+├── uv.lock                 # Locked Python 3.14 dependency graph
+├── config.json             # Default unified runtime and post-processing config
 ├── config/
-│   ├── hot.txt         # Active phoneme hotword baseline synced from local install
-│   └── hot-rule.txt    # Active regex rule baseline synced from local install
-└── docs/
-    ├── design.md       # Full architecture, IPC protocol, and acceptance spec
-    └── baseline.md     # Local hardware, production config, and performance baseline
+│   ├── hot.txt             # Active phoneme hotword baseline synced from local install
+│   └── hot-rule.txt        # Active regex rule baseline synced from local install
+├── docs/
+│   ├── design.md           # Full architecture, IPC protocol, and acceptance spec
+│   ├── baseline.md         # Local hardware, production config, and performance baseline
+│   └── ipc-protocol.md     # Exact Named Pipe <BII wire protocol for the C# front-end
+├── worker/                 # Slim resident Python Qwen3-ASR Named Pipe worker
+├── tests/                  # Automated unit and Windows Named Pipe IPC tests
+└── benchmarks/             # Reproducible 16 kHz PCM fixture generator and benchmark
 ```
 
 ## Documentation
 
 - Architecture, protocol, and acceptance criteria: see [docs/design.md](docs/design.md).
+- Named Pipe `<BII` wire protocol specification: see [docs/ipc-protocol.md](docs/ipc-protocol.md).
 - Local environment and production baseline: see [docs/baseline.md](docs/baseline.md).
 - Repository rules and reference paths: see [AGENTS.md](AGENTS.md).
 
