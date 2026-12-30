@@ -109,7 +109,7 @@ The application uses a strict two-process architecture communicating over a loca
 
 - Keep only 5 top-level Python dependencies: `numpy`, `onnxruntime`, `gguf`, `pypinyin`, and `rapidfuzz`.
 - When porting modules from `CapsWriter-Offline`, strip unused imports of `soundfile`/`srt` from inference code and `watchdog`/`rich` from hotword code, carrying only the dictionary assets required by `chinese_itn` and `zhconv`.
-- Copy only the minimal observed `llama.cpp` DLL subset into `voice-input`'s own deployment directory (`llama.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-vulkan.dll`, `ggml-cpu-zen4.dll`, `ggml-rpc.dll`, plus a generic CPU fallback DLL), and never delete or modify files inside `C:\apps\CapsWriter-Offline`.
+- Copy only the verified 7-DLL minimal `llama.cpp` subset into `voice-input`'s own deployment directory (`llama.dll`, `ggml.dll`, `ggml-base.dll`, `libomp.dll`, `ggml-vulkan.dll`, `ggml-cpu-zen4.dll`, and `ggml-cpu-x64.dll` as the generic CPU fallback; `ggml-rpc.dll` is omitted because local inference does not use RPC), and never delete or modify files inside `C:\apps\CapsWriter-Offline`.
 
 ### 5.2 Segmentation & Qwen3-ASR Inference
 
@@ -140,8 +140,8 @@ The application uses a strict two-process architecture communicating over a loca
 
 ### 6.2 Packaging (Option B: Local `uv` Deployment)
 
-- Release output includes only the framework-dependent `.NET 10` WinExe, Python worker source, `pyproject.toml`, `uv.lock`, default `config.json`, and `config/hot*.txt`, with no bundled Python runtime and no PyInstaller.
-- The local deployment script runs `uv sync --frozen` and resolves the underlying CPython executable plus `.venv` `site-packages` directory for C# to launch directly, avoiding the extra resident process caused by Windows `.venv\Scripts\python.exe` launcher shims.
+- Release output includes only the framework-dependent `.NET 10` WinExe, Python worker source, `pyproject.toml`, `uv.lock`, `.python-version`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, default `config.json`, `config/hot*.txt`, and `deploy.ps1`, with no bundled Python runtime and no PyInstaller.
+- The local deployment script runs `uv sync --frozen --no-dev` (installing only the 5 locked top-level runtime dependencies and their transitive dependencies, excluding dev tools such as `pytest`) and resolves the underlying CPython executable plus `.venv` `site-packages` directory for C# to launch directly, avoiding the extra resident process caused by Windows `.venv\Scripts\python.exe` launcher shims.
 - `config.json` points directly to local model weights so the 2 GB `Qwen3-ASR-1.7B` files do not need to be duplicated.
 
 ## 7. Upstream Source Mapping (`CapsWriter-Offline`)

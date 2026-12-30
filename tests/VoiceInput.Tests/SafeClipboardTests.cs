@@ -22,6 +22,7 @@ public sealed class SafeClipboardTests
         public List<Win32.INPUT[]> SentBatches { get; } = [];
         public Action? OnSend { get; set; }
         public uint? OverrideFirstSendReturn { get; set; }
+        public HashSet<ushort> DownModifiers { get; } = [];
         private int _calls;
 
         public uint Send(Win32.INPUT[] inputs)
@@ -37,7 +38,7 @@ public sealed class SafeClipboardTests
         }
 
         public int GetLastError() => 0;
-        public bool IsVirtualKeyDown(ushort vk) => false;
+        public bool IsVirtualKeyDown(ushort vk) => DownModifiers.Contains(vk);
         public ushort MapVirtualKeyToScanCode(ushort vk) => 0x2F;
     }
 
@@ -47,15 +48,24 @@ public sealed class SafeClipboardTests
 
         public bool OpenSucceeds { get; set; } = true;
         public bool BackupSucceeds { get; set; } = true;
+        public bool SetTempFailBeforeMutation { get; set; }
+        public bool SetTempFailAfterMutation { get; set; }
         public bool OwnerIsCurrent { get; set; } = true;
         public uint SequenceNumber { get; set; } = 10;
         public string CurrentText { get; set; } = "ORIGINAL_CLIPBOARD_CONTENT";
         public bool SetTempTextCalled { get; private set; }
         public bool RestoreCalled { get; private set; }
         public Action? OnClose { get; set; }
+        public Action<int>? OnOpen { get; set; }
+        private int _openCount;
 
         public IDisposable BeginOwnerScope() => new DummyScope();
-        public bool TryOpenWithRetries(int maxAttempts, int retryDelayMs) => OpenSucceeds;
+        public bool TryOpenWithRetries(int maxAttempts, int retryDelayMs)
+        {
+            _openCount++;
+            OnOpen?.Invoke(_openCount);
+            return OpenSucceeds;
+        }
         public void Close() => OnClose?.Invoke();
         public uint GetSequenceNumber() => SequenceNumber;
         public bool IsOwnerCurrent() => OwnerIsCurrent;
@@ -71,9 +81,21 @@ public sealed class SafeClipboardTests
             return true;
         }
 
-        public bool TrySetTemporaryTextOpenClipboard(string text)
+        public bool TrySetTemporaryTextOpenClipboard(string text, out bool clipboardMutated)
         {
             SetTempTextCalled = true;
+            if (SetTempFailBeforeMutation)
+            {
+                clipboardMutated = false;
+                return false;
+            }
+            clipboardMutated = true;
+            if (SetTempFailAfterMutation)
+            {
+                CurrentText = string.Empty;
+                SequenceNumber++;
+                return false;
+            }
             CurrentText = text;
             SequenceNumber++;
             return true;
@@ -168,6 +190,32 @@ public sealed class SafeClipboardTests
     }
 
     [Fact]
+    public void TryPaste_HandlesCloseClipboardFormatSynthesisSequenceIncrement()
+    {
+        // Real Win32 CloseClipboard() synthesizes CF_LOCALE/CF_TEXT/CF_OEMTEXT and bumps the
+        // clipboard sequence number while keeping our private message-only HWND as owner.
+        using var logger = new AppLogger(LogLevel.Info);
+        var clip = new FakeClipboardBackend();
+        clip.OnClose = () =>
+        {
+            if (clip.SetTempTextCalled && !clip.RestoreCalled)
+            {
+                clip.SequenceNumber += 3;
+            }
+        };
+        var sender = new FakeInputSender();
+        var paster = new SafeClipboardPaster(logger, clip, sender, openAttempts: 2, openRetryDelayMs: 1, restoreDelayMs: 0);
+        var window = new FakeWindowProvider(new IntPtr(0x5555), "Notepad.exe");
+
+        ClipboardPasteStatus status = paster.TryPaste("dictated", new IntPtr(0x5555), window, restoreClipboard: true, "Notepad.exe");
+
+        Assert.Equal(ClipboardPasteStatus.Succeeded, status);
+        Assert.Single(sender.SentBatches);
+        Assert.True(clip.RestoreCalled);
+        Assert.Equal("ORIGINAL_CLIPBOARD_CONTENT", clip.CurrentText);
+    }
+
+    [Fact]
     public void TryPaste_WhenForeignAppChangesClipboardBeforeCtrlV_AbortsWithoutPastingOrClobbering()
     {
         using var logger = new AppLogger(LogLevel.Info);
@@ -217,13 +265,125 @@ public sealed class SafeClipboardTests
         bool ok = dispatcher.Dispatch(new ResultPayload { TextNormal = "你好。", TextStripped = "你好" });
 
         Assert.False(ok);
-        // Must have emitted a balancing VK_CONTROL KeyUp so Ctrl is not left stuck down.
+        // sent == 2 delivered Ctrl Down + V Down, so both V Up and Ctrl Up must be balanced.
         Assert.Equal(2, pasteSender.SentBatches.Count);
-        Assert.Single(pasteSender.SentBatches[1]);
-        Assert.Equal(Win32.VK_CONTROL, pasteSender.SentBatches[1][0].U.ki.wVk);
+        Assert.Equal(2, pasteSender.SentBatches[1].Length);
+        Assert.Equal(Win32.VK_V, pasteSender.SentBatches[1][0].U.ki.wVk);
         Assert.Equal(Win32.KEYEVENTF_KEYUP, pasteSender.SentBatches[1][0].U.ki.dwFlags);
+        Assert.Equal(Win32.VK_CONTROL, pasteSender.SentBatches[1][1].U.ki.wVk);
+        Assert.Equal(Win32.KEYEVENTF_KEYUP, pasteSender.SentBatches[1][1].U.ki.dwFlags);
         // Must NOT fall back to typing after partial Ctrl+V delivery.
         Assert.Empty(typeSender.SentBatches);
+    }
+
+    [Fact]
+    public void TryPaste_PreMutationWriteFailure_SkipsRollbackAndLeavesClipboardUntouched()
+    {
+        using var logger = new AppLogger(LogLevel.Info);
+        var clip = new FakeClipboardBackend { SetTempFailBeforeMutation = true };
+        var sender = new FakeInputSender();
+        var paster = new SafeClipboardPaster(logger, clip, sender, openAttempts: 2, openRetryDelayMs: 1, restoreDelayMs: 0);
+        var window = new FakeWindowProvider(new IntPtr(0x5555), "Notepad.exe");
+
+        ClipboardPasteStatus status = paster.TryPaste("dictated", new IntPtr(0x5555), window, restoreClipboard: true, "Notepad.exe");
+
+        Assert.Equal(ClipboardPasteStatus.WriteFailed, status);
+        Assert.False(clip.RestoreCalled);
+        Assert.Equal("ORIGINAL_CLIPBOARD_CONTENT", clip.CurrentText);
+        Assert.Equal(10U, clip.SequenceNumber);
+        Assert.Empty(sender.SentBatches);
+    }
+
+    [Fact]
+    public void TryPaste_PostMutationWriteFailure_RollsBackOriginalClipboard()
+    {
+        using var logger = new AppLogger(LogLevel.Info);
+        var clip = new FakeClipboardBackend { SetTempFailAfterMutation = true };
+        var sender = new FakeInputSender();
+        var paster = new SafeClipboardPaster(logger, clip, sender, openAttempts: 2, openRetryDelayMs: 1, restoreDelayMs: 0);
+        var window = new FakeWindowProvider(new IntPtr(0x5555), "Notepad.exe");
+
+        ClipboardPasteStatus status = paster.TryPaste("dictated", new IntPtr(0x5555), window, restoreClipboard: true, "Notepad.exe");
+
+        Assert.Equal(ClipboardPasteStatus.WriteFailed, status);
+        Assert.True(clip.RestoreCalled);
+        Assert.Equal("ORIGINAL_CLIPBOARD_CONTENT", clip.CurrentText);
+        Assert.Empty(sender.SentBatches);
+    }
+
+    [Fact]
+    public void TryPaste_SkipsRestoreWhenOwnershipLostWithUnchangedSequenceAfterPaste()
+    {
+        using var logger = new AppLogger(LogLevel.Info);
+        var clip = new FakeClipboardBackend();
+        var sender = new FakeInputSender
+        {
+            OnSend = () =>
+            {
+                clip.CurrentText = "FOREIGN_OWNED_SAME_SEQ";
+                clip.OwnerIsCurrent = false;
+            },
+        };
+        var paster = new SafeClipboardPaster(logger, clip, sender, openAttempts: 2, openRetryDelayMs: 1, restoreDelayMs: 0);
+        var window = new FakeWindowProvider(new IntPtr(0x5555), "Notepad.exe");
+
+        ClipboardPasteStatus status = paster.TryPaste("dictated", new IntPtr(0x5555), window, restoreClipboard: true, "Notepad.exe");
+
+        Assert.Equal(ClipboardPasteStatus.Succeeded, status);
+        Assert.False(clip.RestoreCalled);
+        Assert.Equal("FOREIGN_OWNED_SAME_SEQ", clip.CurrentText);
+    }
+
+    [Fact]
+    public void TryPaste_SkipsRestoreWhenOwnershipLostDuringRestoreLockAcquisition()
+    {
+        using var logger = new AppLogger(LogLevel.Info);
+        var clip = new FakeClipboardBackend();
+        clip.OnOpen = openCount =>
+        {
+            // Second TryOpenWithRetries is inside TryRestoreIfUnchanged.
+            if (openCount == 2)
+            {
+                clip.CurrentText = "FOREIGN_RACING_RESTORE_LOCK";
+                clip.OwnerIsCurrent = false;
+            }
+        };
+        var sender = new FakeInputSender();
+        var paster = new SafeClipboardPaster(logger, clip, sender, openAttempts: 2, openRetryDelayMs: 1, restoreDelayMs: 0);
+        var window = new FakeWindowProvider(new IntPtr(0x5555), "Notepad.exe");
+
+        ClipboardPasteStatus status = paster.TryPaste("dictated", new IntPtr(0x5555), window, restoreClipboard: true, "Notepad.exe");
+
+        Assert.Equal(ClipboardPasteStatus.Succeeded, status);
+        Assert.False(clip.RestoreCalled);
+        Assert.Equal("FOREIGN_RACING_RESTORE_LOCK", clip.CurrentText);
+    }
+
+    [Fact]
+    public void TryPaste_WhenClipboardChangesDuringModifierRelease_AbortsBeforeCtrlV()
+    {
+        using var logger = new AppLogger(LogLevel.Info);
+        var clip = new FakeClipboardBackend();
+        var sender = new FakeInputSender();
+        sender.DownModifiers.Add(Win32.VK_LMENU);
+        sender.OnSend = () =>
+        {
+            // First Send is releasing held Alt modifier; simulate foreign clipboard takeover during it.
+            if (sender.SentBatches.Count == 1)
+            {
+                clip.CurrentText = "FOREIGN_DURING_MODIFIER_RELEASE";
+                clip.OwnerIsCurrent = false;
+            }
+        };
+        var paster = new SafeClipboardPaster(logger, clip, sender, openAttempts: 2, openRetryDelayMs: 1, restoreDelayMs: 0);
+        var window = new FakeWindowProvider(new IntPtr(0x5555), "Notepad.exe");
+
+        ClipboardPasteStatus status = paster.TryPaste("dictated", new IntPtr(0x5555), window, restoreClipboard: true, "Notepad.exe");
+
+        Assert.Equal(ClipboardPasteStatus.ClipboardChanged, status);
+        Assert.Single(sender.SentBatches); // Only modifier release was sent; Ctrl+V was aborted!
+        Assert.False(clip.RestoreCalled);
+        Assert.Equal("FOREIGN_DURING_MODIFIER_RELEASE", clip.CurrentText);
     }
 
     [Fact]
@@ -255,25 +415,27 @@ public sealed class SafeClipboardTests
                     {
                         Assert.True(backend.TryOpenWithRetries(5, 15));
                         ClipboardSnapshot? original;
-                        uint seqAfterSet;
                         try
                         {
                             Assert.True(backend.TryBackupOpenClipboard(out original));
                             Assert.NotNull(original);
-                            Assert.True(backend.TrySetTemporaryTextOpenClipboard("voice-input-sta-test"));
+                            Assert.True(backend.TrySetTemporaryTextOpenClipboard("voice-input-sta-test", out bool mutated));
+                            Assert.True(mutated);
                             Assert.NotEqual(IntPtr.Zero, Win32.GetClipboardData(Win32.CF_UNICODETEXT));
                             Assert.NotEqual(IntPtr.Zero, Win32.GetClipboardData(excludeFmt));
-                            seqAfterSet = backend.GetSequenceNumber();
                         }
                         finally
                         {
                             backend.Close();
                         }
 
+                        Assert.True(backend.IsOwnerCurrent());
+                        uint seqAfterClose = backend.GetSequenceNumber();
+
                         Assert.True(backend.TryOpenWithRetries(10, 15));
                         try
                         {
-                            if (backend.GetSequenceNumber() == seqAfterSet)
+                            if (backend.GetSequenceNumber() == seqAfterClose && backend.IsOwnerCurrent())
                             {
                                 Assert.True(backend.TryRestoreOpenClipboard(original!));
                             }

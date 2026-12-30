@@ -24,7 +24,7 @@ public interface IClipboardBackend
     bool TryOpenWithRetries(int maxAttempts, int retryDelayMs);
     void Close();
     bool TryBackupOpenClipboard(out ClipboardSnapshot? snapshot);
-    bool TrySetTemporaryTextOpenClipboard(string text);
+    bool TrySetTemporaryTextOpenClipboard(string text, out bool clipboardMutated);
     bool TryRestoreOpenClipboard(ClipboardSnapshot snapshot);
     uint GetSequenceNumber();
     bool IsOwnerCurrent();
@@ -230,8 +230,10 @@ internal sealed class Win32ClipboardBackend : IClipboardBackend
         return true;
     }
 
-    public bool TrySetTemporaryTextOpenClipboard(string text)
+    public bool TrySetTemporaryTextOpenClipboard(string text, out bool clipboardMutated)
     {
+        clipboardMutated = false;
+
         // Require the clipboard history/cloud-sync exclusion format before publishing dictated text.
         if (_excludeFromMonitorFormat == 0)
         {
@@ -242,6 +244,8 @@ internal sealed class Win32ClipboardBackend : IClipboardBackend
         {
             return false;
         }
+
+        clipboardMutated = true;
 
         if (!TrySetHGlobalFormat(_excludeFromMonitorFormat, [0, 0, 0, 0]))
         {
@@ -458,7 +462,6 @@ public sealed class SafeClipboardPaster
         using IDisposable ownerScope = _clipboard.BeginOwnerScope();
 
         ClipboardSnapshot? backup = null;
-        uint sequenceAfterSet;
 
         if (!_clipboard.TryOpenWithRetries(_openAttempts, _openRetryDelayMs))
         {
@@ -480,22 +483,40 @@ public sealed class SafeClipboardPaster
                 return ClipboardPasteStatus.FocusChanged;
             }
 
-            if (!_clipboard.TrySetTemporaryTextOpenClipboard(text))
+            if (!_clipboard.TrySetTemporaryTextOpenClipboard(text, out bool clipboardMutated))
             {
                 _logger.Warning("ClipboardPaster", "Failed to write temporary dictation text or exclusion format to clipboard.");
-                if (restoreClipboard && backup is not null)
+                if (clipboardMutated && restoreClipboard && backup is not null)
                 {
-                    _ = _clipboard.TryRestoreOpenClipboard(backup);
+                    if (!_clipboard.TryRestoreOpenClipboard(backup))
+                    {
+                        _logger.Warning("ClipboardPaster", "Failed to roll back clipboard backup after temporary write failure.");
+                    }
                 }
                 return ClipboardPasteStatus.WriteFailed;
             }
-
-            // Capture sequence number BEFORE releasing the clipboard lock so a concurrent copy cannot spoof it.
-            sequenceAfterSet = _clipboard.GetSequenceNumber();
         }
         finally
         {
             _clipboard.Close();
+        }
+
+        // Windows synthesizes companion text formats (CF_LOCALE, CF_TEXT, CF_OEMTEXT) inside
+        // CloseClipboard(), incrementing GetClipboardSequenceNumber() after SetClipboardData().
+        // Capture the post-close sequence number while confirming our private owner HWND still owns
+        // the clipboard so a foreign concurrent copy cannot spoof ownership.
+        if (!_clipboard.IsOwnerCurrent())
+        {
+            _logger.Warning("ClipboardPaster", $"Clipboard changed before Ctrl+V; aborting paste to avoid pasting foreign content (app={processName}).");
+            return ClipboardPasteStatus.ClipboardChanged;
+        }
+
+        uint sequenceAfterSet = _clipboard.GetSequenceNumber();
+
+        if (!_clipboard.IsOwnerCurrent() || _clipboard.GetSequenceNumber() != sequenceAfterSet)
+        {
+            _logger.Warning("ClipboardPaster", $"Clipboard changed before Ctrl+V; aborting paste to avoid pasting foreign content (app={processName}).");
+            return ClipboardPasteStatus.ClipboardChanged;
         }
 
         if (expectedHwnd != IntPtr.Zero && windowProvider.GetForegroundHwnd() != expectedHwnd)
@@ -503,12 +524,6 @@ public sealed class SafeClipboardPaster
             _logger.Warning("ClipboardPaster", $"Foreground HWND changed before Ctrl+V; restoring clipboard without pasting (app={processName}).");
             TryRestoreIfUnchanged(restoreClipboard, backup, sequenceAfterSet);
             return ClipboardPasteStatus.FocusChanged;
-        }
-
-        if (_clipboard.GetSequenceNumber() != sequenceAfterSet || !_clipboard.IsOwnerCurrent())
-        {
-            _logger.Warning("ClipboardPaster", $"Clipboard changed before Ctrl+V; aborting paste to avoid pasting foreign content (app={processName}).");
-            return ClipboardPasteStatus.ClipboardChanged;
         }
 
         // Release held modifiers so Ctrl+V does not become Ctrl+Alt+V / Ctrl+Shift+V.
@@ -526,12 +541,23 @@ public sealed class SafeClipboardPaster
             return ClipboardPasteStatus.FocusChanged;
         }
 
+        if (_clipboard.GetSequenceNumber() != sequenceAfterSet || !_clipboard.IsOwnerCurrent())
+        {
+            _logger.Warning("ClipboardPaster", $"Clipboard changed right before Ctrl+V; aborting paste to avoid pasting foreign content (app={processName}).");
+            return ClipboardPasteStatus.ClipboardChanged;
+        }
+
         Win32.INPUT[] ctrlV = BuildCtrlVInputs(_inputSender.MapVirtualKeyToScanCode);
         uint sent = _inputSender.Send(ctrlV);
         if (sent != ctrlV.Length)
         {
             int err = _inputSender.GetLastError();
-            if (sent >= 1 && sent < ctrlV.Length)
+            if (sent == 2)
+            {
+                // Ctrl Down + V Down were delivered; release both V and Ctrl so neither key stays stuck.
+                _ = _inputSender.Send([ctrlV[2], ctrlV[3]]);
+            }
+            else if (sent is 1 or 3)
             {
                 // Balance VK_CONTROL Down so Ctrl is never left stuck down after partial SendInput delivery.
                 _ = _inputSender.Send([ctrlV[3]]);
@@ -539,6 +565,11 @@ public sealed class SafeClipboardPaster
             _logger.Warning(
                 "ClipboardPaster",
                 $"Ctrl+V SendInput sent {sent}/{ctrlV.Length} events (winerror={err}, app={processName}).");
+            if (sent >= 2 && restoreClipboard && backup is not null && _restoreDelayMs > 0)
+            {
+                // Ctrl+V KeyDown was queued to the target; wait before restoring so it can read temporary text.
+                Thread.Sleep(_restoreDelayMs);
+            }
             TryRestoreIfUnchanged(restoreClipboard, backup, sequenceAfterSet);
             return ClipboardPasteStatus.PasteSendFailed;
         }
@@ -562,7 +593,7 @@ public sealed class SafeClipboardPaster
             return;
         }
 
-        if (_clipboard.GetSequenceNumber() != expectedSequence)
+        if (_clipboard.GetSequenceNumber() != expectedSequence || !_clipboard.IsOwnerCurrent())
         {
             _logger.Info("ClipboardPaster", "Clipboard sequence changed after paste; skipping restore to preserve newer user content.");
             return;
@@ -576,8 +607,8 @@ public sealed class SafeClipboardPaster
 
         try
         {
-            // Re-verify sequence number inside the clipboard lock to avoid race conditions.
-            if (_clipboard.GetSequenceNumber() != expectedSequence)
+            // Re-verify sequence number and ownership inside the clipboard lock to avoid race conditions.
+            if (_clipboard.GetSequenceNumber() != expectedSequence || !_clipboard.IsOwnerCurrent())
             {
                 _logger.Info("ClipboardPaster", "Clipboard sequence changed before restore lock; preserving newer user content.");
                 return;

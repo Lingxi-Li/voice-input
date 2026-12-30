@@ -28,7 +28,11 @@ voice-input/
 ├── docs/
 │   ├── design.md           # Full architecture, IPC protocol, and acceptance spec
 │   ├── baseline.md         # Local hardware, production config, and performance baseline
-│   └── ipc-protocol.md     # Exact Named Pipe <BII wire protocol for the C# front-end
+│   ├── ipc-protocol.md     # Exact Named Pipe <BII wire protocol for the C# front-end
+│   └── acceptance.md       # Stage 3 Option B packaging, compatibility, and benchmark report
+├── scripts/
+│   ├── build.ps1           # Option B release bundle staging script (.NET 10 + worker source)
+│   └── deploy.ps1          # Local uv --no-dev sync, CPython resolution, and 7-DLL llama copy
 ├── src/
 │   └── VoiceInput/         # .NET 10 WinExe front-end (tray, hook, WASAPI, output, IPC)
 ├── worker/                 # Slim resident Python Qwen3-ASR Named Pipe worker
@@ -36,9 +40,41 @@ voice-input/
 └── benchmarks/             # Reproducible 16 kHz PCM fixture generator and benchmark
 ```
 
-## Build & Test
+## Option B Build & Local Deployment
 
-Sync the local Python `.venv` dependencies first with `uv`:
+Build a clean Option B release bundle into `dist\voice-input` (no bundled Python runtime, no PyInstaller, and no duplicated model weights):
+
+```powershell
+pwsh -File scripts\build.ps1
+```
+
+Re-running `scripts\build.ps1` cleans the target directory before staging, so back up any customized `config.json` or `config\hot*.txt` files in `dist\voice-input` before rebuilding.
+
+Deploy locally using `uv` (`uv sync --frozen --no-dev`) to install only the 5 locked top-level runtime dependencies (16 packages total including transitive dependencies, excluding `pytest`), resolve the underlying CPython `pythonw.exe` interpreter, copy the verified 7 minimal `llama.cpp` DLLs, validate the external `Qwen3-ASR-1.7B` weights in place, and update `dist\voice-input\config.json`:
+
+```powershell
+pwsh -File scripts\deploy.ps1
+```
+
+The staged `deploy.ps1` copy inside `dist\voice-input\deploy.ps1` can also be invoked directly from an extracted release folder.
+Optional parameters support overriding the target directory (`-DeployDir`), `llama.cpp` DLL source directory (`-LlamaSourceDir`), model weights directory (`-ModelDir`), and adding a user Startup shortcut (`-CreateStartupShortcut`) without modifying any existing shortcuts.
+
+Exit any running legacy `CapsWriter-Offline` client before launching `VoiceInput.exe` or enabling `-CreateStartupShortcut` to avoid duplicate `VK_CAPITAL` hooks and double text injection.
+Launch the deployed two-process app with no console window:
+
+```powershell
+Start-Process dist\voice-input\VoiceInput.exe -WorkingDirectory dist\voice-input
+```
+
+## Tray & Configuration
+
+- Hold `CapsLock` (`>= 0.3s`) to dictate and release to inject text; short presses (`< 0.3s`) toggle CapsLock normally without triggering dictation.
+- Use the single system tray menu to inspect worker status (`Starting`, `Ready`, `Recording`, `Processing`, `Stopped`, `Error`), reload `config/hot.txt` and `config/hot-rule.txt` without restarting the model, restart or stop/start the worker, open the configuration folder, or exit cleanly (sending `SHUTDOWN` with a Windows Job Object fallback guaranteeing zero orphan worker processes).
+- Adjust model paths, `hold_threshold_sec`, post-processing options, `paste_apps`, `trash_punc_apps`, and `logging.level` (default `INFO`, never logging dictated text) in `config.json`.
+
+## Development & Test
+
+Sync the local Python `.venv` dependencies (including `pytest`) with `uv`:
 
 ```powershell
 uv sync --frozen
@@ -68,6 +104,7 @@ dotnet test VoiceInput.sln
 - Architecture, protocol, and acceptance criteria: see [docs/design.md](docs/design.md).
 - Named Pipe `<BII` wire protocol specification: see [docs/ipc-protocol.md](docs/ipc-protocol.md).
 - Local environment and production baseline: see [docs/baseline.md](docs/baseline.md).
+- Stage 3 E2E acceptance and benchmark results: see [docs/acceptance.md](docs/acceptance.md).
 - Repository rules and reference paths: see [AGENTS.md](AGENTS.md).
 
 ## License & Attribution
