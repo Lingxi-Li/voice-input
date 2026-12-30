@@ -31,7 +31,7 @@ voice-input/
 │   ├── ipc-protocol.md     # Exact Named Pipe <BII wire protocol for the C# front-end
 │   └── acceptance.md       # Stage 3 Option B packaging, compatibility, and benchmark report
 ├── scripts/
-│   ├── build.ps1           # Self-contained .NET 10 win-x64 + worker bundle staging script
+│   ├── build.ps1           # Compressed single-file self-contained .NET 10 win-x64 + worker bundle script
 │   ├── deploy.ps1          # Local uv --no-dev sync, CPython validation, 7-DLL llama & model copy
 │   └── rebuild.ps1         # In-place dist\voice-input stop, rebuild, deploy, and auto-restart script
 ├── src/
@@ -44,7 +44,7 @@ voice-input/
 ## Option B Build & Local Deployment
 
 `dist\voice-input` is designed to be used directly as the portable, self-contained local installation.
-Build the multi-file self-contained `.NET 10` (`win-x64`, `en-US` satellite resources only) front-end and stage the Python worker bundle into `dist\voice-input` (without bundling a Python runtime and without PyInstaller):
+Build the single-file compressed self-contained `.NET 10` (`win-x64`, `PublishSingleFile=true`, `EnableCompressionInSingleFile=true`, `en-US` satellite resources only) front-end and stage the Python worker bundle into `dist\voice-input` (without bundling a Python runtime and without PyInstaller):
 
 ```powershell
 pwsh -File scripts\build.ps1

@@ -802,17 +802,50 @@ function Start-VoiceInputAndVerify {
     throw ('Timed out waiting for VoiceInput.exe (PID={0}) to reach READY within {1}s. Inspect {2}. Recent output: {3}' -f $frontendPid, $timeoutSeconds, $frontendLogPath, $accumulatedLog.Trim())
 }
 
+function Assert-StartupShortcutWritable {
+    $startupDir = [Environment]::GetFolderPath('Startup')
+    if ([string]::IsNullOrWhiteSpace($startupDir) -or -not (Test-Path -LiteralPath $startupDir -PathType Container)) {
+        throw "Unable to locate user Startup directory: $startupDir"
+    }
+
+    $shortcutPath = Join-Path $startupDir 'voice-input.lnk'
+    if (-not (Test-Path -LiteralPath $shortcutPath)) {
+        return
+    }
+    if (-not (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) {
+        throw "Refusing to overwrite non-file entry at Startup shortcut path: $shortcutPath"
+    }
+
+    $shell = $null
+    $shortcut = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        $existingTarget = [string]$shortcut.TargetPath
+        $existingLeaf = if ([string]::IsNullOrWhiteSpace($existingTarget)) { '' } else { Split-Path -Leaf $existingTarget }
+
+        if (-not $existingLeaf.Equals('VoiceInput.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to overwrite unrelated existing Startup shortcut: $shortcutPath (target: $existingTarget)"
+        }
+    } finally {
+        if ($null -ne $shortcut) {
+            $null = [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut)
+        }
+        if ($null -ne $shell) {
+            $null = [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+        }
+    }
+}
+
 function New-StartupShortcut {
     param(
         [Parameter(Mandatory)][string]$TargetExe,
         [Parameter(Mandatory)][string]$WorkingDir
     )
 
-    $startupDir = [Environment]::GetFolderPath('Startup')
-    if ([string]::IsNullOrWhiteSpace($startupDir) -or -not (Test-Path -LiteralPath $startupDir -PathType Container)) {
-        throw "Unable to locate user Startup directory: $startupDir"
-    }
+    Assert-StartupShortcutWritable
 
+    $startupDir = [Environment]::GetFolderPath('Startup')
     $shortcutPath = Join-Path $startupDir 'voice-input.lnk'
     $shell = $null
     $shortcut = $null
@@ -824,18 +857,17 @@ function New-StartupShortcut {
         if ($alreadyExists) {
             $existingTarget = [string]$shortcut.TargetPath
             $existingWorkingDir = [string]$shortcut.WorkingDirectory
-            $existingLeaf = if ([string]::IsNullOrWhiteSpace($existingTarget)) { '' } else { Split-Path -Leaf $existingTarget }
+            $existingArgs = [string]$shortcut.Arguments
 
-            if (-not $existingLeaf.Equals('VoiceInput.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw "Refusing to overwrite unrelated existing Startup shortcut: $shortcutPath (target: $existingTarget)"
-            }
-
-            if ($existingTarget -ieq $TargetExe -and $existingWorkingDir -ieq $WorkingDir) {
+            if ($existingTarget -ieq $TargetExe -and
+                $existingWorkingDir -ieq $WorkingDir -and
+                [string]::IsNullOrEmpty($existingArgs)) {
                 return $shortcutPath
             }
         }
 
         $shortcut.TargetPath = $TargetExe
+        $shortcut.Arguments = ''
         $shortcut.WorkingDirectory = $WorkingDir
         $shortcut.Description = 'Voice Input - Local offline voice dictation'
         $shortcut.Save()
@@ -1054,6 +1086,10 @@ if ($copyModels) {
         $missingModelList = $missingModelFiles -join ', '
         throw ('Missing required Qwen3-ASR-1.7B model file(s) in {0}: {1}' -f $targetModelDir, $missingModelList)
     }
+}
+
+if ($CreateStartupShortcut) {
+    Assert-StartupShortcutWritable
 }
 
 if ($ValidateOnly) {

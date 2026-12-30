@@ -19,18 +19,34 @@ public enum TrayStatus
 /// </summary>
 public sealed class TrayIconSet : IDisposable
 {
+    internal static readonly Color ReadyBackgroundColor = Color.FromArgb(0, 120, 212);
+    internal static readonly Color RecordingBackgroundColor = Color.FromArgb(22, 163, 74);
+    internal static readonly Color StartingBackgroundColor = Color.FromArgb(217, 119, 6);
+    internal static readonly Color ProcessingBackgroundColor = Color.FromArgb(217, 119, 6);
+    internal static readonly Color ErrorBackgroundColor = Color.FromArgb(220, 38, 38);
+    internal static readonly Color StoppedBackgroundColor = Color.FromArgb(100, 116, 139);
+
     private readonly Dictionary<TrayStatus, Icon> _icons = new();
     private bool _disposed;
 
     public TrayIconSet()
     {
-        _icons[TrayStatus.Starting] = CreateStatusIcon(Color.FromArgb(234, 179, 8));   // Amber
-        _icons[TrayStatus.Ready] = CreateStatusIcon(Color.FromArgb(34, 197, 94));      // Green
-        _icons[TrayStatus.Recording] = CreateStatusIcon(Color.FromArgb(239, 68, 68));  // Red
-        _icons[TrayStatus.Processing] = CreateStatusIcon(Color.FromArgb(59, 130, 246));// Blue
-        _icons[TrayStatus.Stopped] = CreateStatusIcon(Color.FromArgb(148, 163, 184));  // Gray
-        _icons[TrayStatus.Error] = CreateStatusIcon(Color.FromArgb(185, 28, 28));      // Dark Red
+        foreach (TrayStatus status in Enum.GetValues<TrayStatus>())
+        {
+            _icons[status] = CreateStatusIcon(GetBackgroundColor(status));
+        }
     }
+
+    internal static Color GetBackgroundColor(TrayStatus status) => status switch
+    {
+        TrayStatus.Starting => StartingBackgroundColor,
+        TrayStatus.Ready => ReadyBackgroundColor,
+        TrayStatus.Recording => RecordingBackgroundColor,
+        TrayStatus.Processing => ProcessingBackgroundColor,
+        TrayStatus.Stopped => StoppedBackgroundColor,
+        TrayStatus.Error => ErrorBackgroundColor,
+        _ => throw new ArgumentOutOfRangeException(nameof(status), status, "Unsupported tray status."),
+    };
 
     public Icon GetIcon(TrayStatus status) => _icons[status];
 
@@ -38,33 +54,35 @@ public sealed class TrayIconSet : IDisposable
     {
         const int size = 32;
         using var bmp = new Bitmap(size, size);
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(Color.Transparent);
-
-        // Filled circular status badge.
-        using (var bgBrush = new SolidBrush(badgeColor))
+        using (Graphics g = Graphics.FromImage(bmp))
         {
-            g.FillEllipse(bgBrush, 2, 2, size - 4, size - 4);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+
+            // Filled circular status badge matching Narrator's 32x32 badge proportions.
+            using (var bgBrush = new SolidBrush(badgeColor))
+            {
+                g.FillEllipse(bgBrush, 1, 1, 30, 30);
+            }
+
+            // Crisp white microphone capsule + stand glyph.
+            using var fgBrush = new SolidBrush(Color.White);
+            using var fgPen = new Pen(Color.White, 2.2f)
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round,
+            };
+
+            // Microphone capsule
+            g.FillRectangle(fgBrush, 13, 7, 6, 10);
+            g.FillEllipse(fgBrush, 13, 5, 6, 5);
+            g.FillEllipse(fgBrush, 13, 14, 6, 5);
+
+            // U-shaped cradle arc and base stem
+            g.DrawArc(fgPen, 10, 10, 12, 11, 15, 150);
+            g.DrawLine(fgPen, 16, 21, 16, 25);
+            g.DrawLine(fgPen, 12, 25, 20, 25);
         }
-
-        // Crisp white microphone capsule + stand glyph.
-        using var fgBrush = new SolidBrush(Color.White);
-        using var fgPen = new Pen(Color.White, 2.2f)
-        {
-            StartCap = LineCap.Round,
-            EndCap = LineCap.Round,
-        };
-
-        // Microphone capsule
-        g.FillRectangle(fgBrush, 13, 7, 6, 10);
-        g.FillEllipse(fgBrush, 13, 5, 6, 5);
-        g.FillEllipse(fgBrush, 13, 14, 6, 5);
-
-        // U-shaped cradle arc and base stem
-        g.DrawArc(fgPen, 10, 10, 12, 11, 15, 150);
-        g.DrawLine(fgPen, 16, 21, 16, 25);
-        g.DrawLine(fgPen, 12, 25, 20, 25);
 
         IntPtr hIcon = bmp.GetHicon();
         try

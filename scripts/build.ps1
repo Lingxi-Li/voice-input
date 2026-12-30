@@ -1,14 +1,14 @@
 #Requires -Version 7.2
 <#
 .SYNOPSIS
-    Builds an Option B release bundle for voice-input with a self-contained .NET 10 front-end.
+    Builds an Option B release bundle for voice-input with a single-file compressed self-contained .NET 10 front-end.
 
 .DESCRIPTION
-    Publishes the multi-file self-contained .NET 10 win-x64 WinExe front-end (preventing
-    background .NET Desktop Runtime updates from breaking the installed app) and stages the
-    slim Python worker source (excluding __pycache__ and bytecode), uv lockfiles, default
-    configuration, wordlists, license notices, and the local deployment script into the output
-    directory without bundling a Python runtime or using PyInstaller.
+    Publishes the single-file compressed self-contained .NET 10 win-x64 WinExe front-end
+    (preventing background .NET Desktop Runtime updates from breaking the installed app) and
+    stages the slim Python worker source (excluding __pycache__ and bytecode), uv lockfiles,
+    default configuration, wordlists, license notices, and the local deployment script into
+    the output directory without bundling a Python runtime or using PyInstaller.
 
     When rebuilding in-place into an existing directory (such as dist\voice-input), any
     running VoiceInput.exe instance from that directory is stopped cleanly by PID first, stale
@@ -529,13 +529,15 @@ try {
         }
     }
 
-    # 1. Publish multi-file self-contained .NET 10 win-x64 WinExe (no bundled Python runtime or PyInstaller).
+    # 1. Publish single-file compressed self-contained .NET 10 win-x64 WinExe (no bundled Python runtime or PyInstaller).
     $publishArgs = @(
         'publish',
         $csprojPath,
         '-c', $Configuration,
         '-r', 'win-x64',
         '--self-contained', 'true',
+        '-p:PublishSingleFile=true',
+        '-p:EnableCompressionInSingleFile=true',
         '-o', $resolvedOutputDir,
         '--nologo'
     )
@@ -548,9 +550,21 @@ try {
     if (-not (Test-Path -LiteralPath $publishedExe -PathType Leaf)) {
         throw "Expected published executable was not found: $publishedExe"
     }
-    $publishedCoreClr = Join-Path $resolvedOutputDir 'coreclr.dll'
-    if (-not (Test-Path -LiteralPath $publishedCoreClr -PathType Leaf)) {
-        throw "Expected self-contained .NET runtime library was not found: $publishedCoreClr"
+
+    $publishedExeSize = (Get-Item -LiteralPath $publishedExe).Length
+    if ($publishedExeSize -le 10MB) {
+        $publishedExeMb = [Math]::Round($publishedExeSize / 1MB, 2)
+        throw ('Expected self-contained single-file VoiceInput.exe (> 10 MB), but found {0} MB at {1}' -f $publishedExeMb, $publishedExe)
+    }
+
+    $unexpectedLooseRuntimeFiles = @(Get-ChildItem -LiteralPath $resolvedOutputDir -File -Force | Where-Object {
+        $_.Extension -ieq '.dll' -or
+        $_.Name -ilike '*.deps.json' -or
+        $_.Name -ilike '*.runtimeconfig.json'
+    })
+    if ($unexpectedLooseRuntimeFiles.Count -gt 0) {
+        $looseNames = ($unexpectedLooseRuntimeFiles | ForEach-Object { $_.Name }) -join ', '
+        throw "Expected single-file publish without loose .NET runtime files in $resolvedOutputDir, but found: $looseNames"
     }
 
     # 2. Stage slim Python worker source without __pycache__ or bytecode files.

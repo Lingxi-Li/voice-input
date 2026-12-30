@@ -4,20 +4,21 @@ This document records the verified Stage 3 Option B packaging footprint, idle re
 
 ## 1. Option B Bundle & Disk Footprint
 
-Built with `pwsh -File scripts\build.ps1` (`Release`, `-r win-x64 --self-contained true`, `SatelliteResourceLanguages=en-US`) and deployed locally into `dist\voice-input` with `pwsh -File scripts\deploy.ps1` (`uv sync --frozen --no-dev`, eager CPython `pythonw.exe` validation with dynamic runtime resolution, read-only copy of the 7 minimal `llama.cpp` DLLs, self-contained copy of the 3 `Qwen3-ASR-1.7B` model weights, and zero absolute paths in `config.json`).
+Built with `pwsh -File scripts\build.ps1` (`Release`, `-r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true`, `SatelliteResourceLanguages=en-US`) and deployed locally into `dist\voice-input` with `pwsh -File scripts\deploy.ps1` (`uv sync --frozen --no-dev`, eager CPython `pythonw.exe` validation with dynamic runtime resolution, read-only copy of the 7 minimal `llama.cpp` DLLs, self-contained copy of the 3 `Qwen3-ASR-1.7B` model weights, and zero absolute paths in `config.json`).
 
 | Component | Files | Size (MB) | Notes |
 |---|---:|---:|---|
-| C# `.NET 10` self-contained `win-x64` publish (`VoiceInput.exe` + runtime) | 219 | 108.98 | Multi-file self-contained `WinExe` (`en-US` satellite resources only), no bundled Python runtime, no PyInstaller |
+| C# `.NET 10` single-file self-contained `win-x64` publish (`VoiceInput.exe` + `VoiceInput.pdb`) | 2 | 46.98 | Compressed single-file self-contained `WinExe` (`46.93 MB` exe + `0.05 MB` pdb, `en-US` satellite resources only), zero loose `.NET` DLLs, no bundled Python runtime, no PyInstaller |
 | `worker/` source | 40 | 0.71 | 37 `.py` + 3 `.json` assets, zero `__pycache__`/`.pyc` |
 | `config/` + root lockfiles & scripts | 9 | 0.24 | Clean `hot.txt` (3 entries), `hot-rule.txt` (5 rules), portable `config.json`, `pyproject.toml`, `uv.lock`, `deploy.ps1`, notices |
-| **Pre-deploy staged app files total** | **268** | **109.93** | Zero bundled Python runtime, zero model weights, zero unused locale folders |
+| **Pre-deploy staged app files total** | **51** | **47.93** | Down from 268 files / 109.93 MB multi-file publish; zero bundled Python runtime, zero model weights, zero unused locale folders |
 | `llama/` minimal DLL subset | 7 | 58.43 | `llama.dll`, `ggml.dll`, `ggml-base.dll`, `libomp.dll`, `ggml-vulkan.dll`, `ggml-cpu-zen4.dll`, `ggml-cpu-x64.dll` |
-| `.venv/` runtime dependencies | 1,818 | 105.18 | 16 packages from 5 locked runtime deps; zero `pytest`, zero bundled `python3*.dll` |
-| **Runtime subtotal (excl. models)** | **2,093** | **273.54** | Legacy `internal/` (196 MB) + `core/` (101 MB) = **297 MB** (`-7.9%`, while including self-contained `.NET 10`) |
+| `.venv/` runtime dependencies | 2,013 | 108.72 | 16 packages from 5 locked runtime deps (including generated `.pyc` cache); zero `pytest`, zero bundled `python3*.dll` |
+| **Runtime subtotal (excl. models)** | **2,071** | **215.08** | Legacy `internal/` (196 MB) + `core/` (101 MB) = **297 MB** (`-27.6%`, while including self-contained `.NET 10`) |
 | `models/Qwen3-ASR-1.7B/` self-contained copy | 3 | 2,009.53 | `qwen3_asr_encoder_frontend.onnx`, `qwen3_asr_encoder_backend.onnx`, `qwen3_asr_llm.gguf` |
-| **Total self-contained local install (`dist\voice-input`)** | **2,096** | **2,283.06** | Independent of `C:\apps\CapsWriter-Offline` with zero absolute paths in `config.json` |
+| **Total self-contained local install (`dist\voice-input`, excl. runtime `logs/`)** | **2,074** | **2,224.61** | Independent of `C:\apps\CapsWriter-Offline` with zero absolute paths in `config.json` |
 
+- Verified `scripts\build.ps1` removes stale legacy multi-file `.NET` DLLs during in-place upgrades and asserts `VoiceInput.exe > 10 MB` with zero loose `.dll`, `.deps.json`, or `.runtimeconfig.json` files in `dist\voice-input` root.
 - Verified `deploy.ps1` runs identically from both `scripts\deploy.ps1` and the staged `dist\voice-input\deploy.ps1`.
 - Verified fail-fast validation before mutating `.venv`, `llama\`, `models\`, or `config.json` (and before stopping any running instance) when any required `llama.cpp` DLL or `Qwen3-ASR-1.7B` model file is missing.
 - Verified in-place rebuilds via `scripts\rebuild.ps1` preserve `models\`, `.venv\`, `llama\`, and `logs\` by default, stop any running `dist\voice-input\VoiceInput.exe` by PID before updating files, and restart it detached with `READY` verification.
@@ -61,7 +62,7 @@ Verified directly against the running deployed `dist\voice-input\VoiceInput.exe`
 
 ### 3.2 Per-App Injection & Clipboard Safety
 
-Verified on an unlocked Windows 11 desktop using the deployed `VoiceInput.dll` and `config.json`:
+Verified during Stage 3 acceptance on an unlocked Windows 11 desktop against the compiled `VoiceInput` assembly and deployed `config.json` (historical pre-single-file verification; text injection and clipboard code remain unchanged):
 
 - **Case-insensitive routing**: Verified `Weixin.exe`, `WeiXin.exe`, `weixin.exe`, `notepad.exe`, and `TELEGRAM.EXE` resolve to paste mode, `WeiXin.exe` resolves to forced trailing punctuation stripping, and non-listed processes resolve to Unicode typing.
   Note that `trash_punc_apps` defaults to `["Weixin.exe"]`, so `Notepad.exe` injects `text_normal` unless added to `trash_punc_apps`.
