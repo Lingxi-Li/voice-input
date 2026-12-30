@@ -18,6 +18,7 @@ voice-input/
 ├── LICENSE                 # MIT license with upstream copyright attribution
 ├── THIRD_PARTY_NOTICES.md  # Full MIT license texts for ported upstream components
 ├── README.md               # Project overview
+├── VoiceInput.sln          # .NET 10 solution for the C# front-end and tests
 ├── pyproject.toml          # uv project with 5 top-level runtime dependencies
 ├── uv.lock                 # Locked Python 3.14 dependency graph
 ├── config.json             # Default unified runtime and post-processing config
@@ -28,9 +29,38 @@ voice-input/
 │   ├── design.md           # Full architecture, IPC protocol, and acceptance spec
 │   ├── baseline.md         # Local hardware, production config, and performance baseline
 │   └── ipc-protocol.md     # Exact Named Pipe <BII wire protocol for the C# front-end
+├── src/
+│   └── VoiceInput/         # .NET 10 WinExe front-end (tray, hook, WASAPI, output, IPC)
 ├── worker/                 # Slim resident Python Qwen3-ASR Named Pipe worker
-├── tests/                  # Automated unit and Windows Named Pipe IPC tests
+├── tests/                  # Python worker tests and .NET unit/integration tests
 └── benchmarks/             # Reproducible 16 kHz PCM fixture generator and benchmark
+```
+
+## Build & Test
+
+Sync the local Python `.venv` dependencies first with `uv`:
+
+```powershell
+uv sync --frozen
+```
+
+Run the Python worker unit and IPC tests:
+
+```powershell
+uv run pytest
+```
+
+Build the `.NET 10` C# front-end and run portable unit tests (no local model weights or PCM fixtures required):
+
+```powershell
+dotnet build VoiceInput.sln
+dotnet test VoiceInput.sln --filter "Category!=Live"
+```
+
+Run the full `.NET 10` suite including live worker, WASAPI, and Job Object integration tests (requires local `Qwen3-ASR-1.7B` weights configured in `config.json`, `llama/` DLLs, and `benchmarks/samples/short.pcm` generated via `uv run python benchmarks/generate_samples.py`):
+
+```powershell
+dotnet test VoiceInput.sln
 ```
 
 ## Documentation
