@@ -1,6 +1,6 @@
 {
   "model": {
-    "dir": "C:\\apps\\CapsWriter-Offline\\models\\Qwen3-ASR\\Qwen3-ASR-1.7B",
+    "dir": "models/Qwen3-ASR-1.7B",
     "encoder_frontend": "qwen3_asr_encoder_frontend.onnx",
     "encoder_backend": "qwen3_asr_encoder_backend.onnx",
     "llm_gguf": "qwen3_asr_llm.gguf",

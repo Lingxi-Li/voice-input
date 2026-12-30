@@ -81,8 +81,15 @@ class RuleCorrector:
         for line_no, line in enumerate(rule_text.splitlines(), start=1):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            parts = line.split(" = ")
-            if len(parts) != 2:
+            if " = " in line:
+                parts = line.split(" = ")
+            else:
+                stripped_right = line.rstrip()
+                if stripped_right.endswith(" =") or stripped_right.endswith("\t="):
+                    parts = [stripped_right[:-1].rstrip(), ""]
+                else:
+                    parts = [line]
+            if len(parts) != 2 or not parts[0].strip():
                 if strict:
                     raise ValueError(f"Invalid rule syntax on line {line_no}: expected '<pattern> = <replacement>'")
                 continue

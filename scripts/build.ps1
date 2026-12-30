@@ -1,29 +1,55 @@
 #Requires -Version 7.2
 <#
 .SYNOPSIS
-    Builds an Option B release bundle for voice-input without bundling Python or model weights.
+    Builds an Option B release bundle for voice-input with a self-contained .NET 10 front-end.
 
 .DESCRIPTION
-    Publishes the framework-dependent .NET 10 WinExe front-end and stages the slim Python
-    worker source (excluding __pycache__ and bytecode), uv lockfiles, default configuration,
-    wordlists, license notices, and the local deployment script into the output directory.
+    Publishes the multi-file self-contained .NET 10 win-x64 WinExe front-end (preventing
+    background .NET Desktop Runtime updates from breaking the installed app) and stages the
+    slim Python worker source (excluding __pycache__ and bytecode), uv lockfiles, default
+    configuration, wordlists, license notices, and the local deployment script into the output
+    directory without bundling a Python runtime or using PyInstaller.
+
+    When rebuilding in-place into an existing directory (such as dist\voice-input), any
+    running VoiceInput.exe instance from that directory is stopped cleanly by PID first, stale
+    root-level build artifacts are removed, and heavy deployed runtime directories (models\,
+    .venv\, llama\, logs\) are preserved by default unless -Clean is specified.
 
 .PARAMETER OutputDir
     Target directory for the staged release bundle. Defaults to <repo>\dist\voice-input.
 
 .PARAMETER Configuration
     .NET build configuration to publish (Release or Debug). Defaults to Release.
+
+.PARAMETER Clean
+    Removes the entire OutputDir (including models\, .venv\, llama\, and logs\) before
+    staging a completely fresh bundle.
+
+.PARAMETER PreserveConfig
+    Preserves existing config.json, config\hot.txt, and config\hot-rule.txt in OutputDir
+    during an in-place rebuild, copying defaults only for files that do not yet exist.
+    Cannot be combined with -Clean.
 #>
 [CmdletBinding()]
 param(
     [string]$OutputDir,
 
     [ValidateSet('Release', 'Debug')]
-    [string]$Configuration = 'Release'
+    [string]$Configuration = 'Release',
+
+    [switch]$Clean,
+
+    [switch]$PreserveConfig
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($Clean -and $PreserveConfig) {
+    throw 'Cannot combine -Clean and -PreserveConfig.'
+}
+
+$preservedRuntimeDirNames = @('models', '.venv', 'llama', 'logs')
 
 function Resolve-FullPath {
     param([Parameter(Mandatory)][string]$Path)
@@ -53,17 +79,23 @@ function Test-PathsOverlap {
         (Test-PathIsSameOrDescendant -Candidate $PathB -Base $PathA)
 }
 
+function Assert-NoReparsePoint {
+    param([Parameter(Mandatory)][string]$TargetPath)
+
+    if (Test-Path -LiteralPath $TargetPath) {
+        $item = Get-Item -LiteralPath $TargetPath -Force
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to mutate symlink or junction: $TargetPath"
+        }
+    }
+}
+
 function Assert-NoReparsePointInExistingPath {
     param([Parameter(Mandatory)][string]$TargetPath)
 
     $current = $TargetPath.TrimEnd('\', '/')
     while (-not [string]::IsNullOrEmpty($current)) {
-        if (Test-Path -LiteralPath $current) {
-            $item = Get-Item -LiteralPath $current -Force
-            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Refusing to mutate path traversing a symlink or junction: $current"
-            }
-        }
+        Assert-NoReparsePoint -TargetPath $current
         $parent = Split-Path -Parent $current
         if ([string]::IsNullOrEmpty($parent) -or $parent -ieq $current) {
             break
@@ -106,6 +138,7 @@ function Assert-SafeOutputDirectory {
         'config',
         'docs',
         'llama',
+        'models',
         'scripts',
         'src',
         'tests',
@@ -133,9 +166,282 @@ function Assert-SafeOutputDirectory {
             (Test-Path -LiteralPath (Join-Path $normalizedTarget 'pyproject.toml') -PathType Leaf)
 
         if (-not $isUnderDist -and $existingEntries.Count -gt 0 -and -not $isExistingBundle) {
-            throw "Refusing to recursively delete non-empty unrelated directory: $TargetDir"
+            throw "Refusing to mutate non-empty unrelated directory: $TargetDir"
         }
     }
+}
+
+function Wait-TargetFilesUnlocked {
+    param([Parameter(Mandatory)][string]$TargetDir)
+
+    $lockProbeFiles = @(
+        (Join-Path $TargetDir 'VoiceInput.exe'),
+        (Join-Path $TargetDir 'VoiceInput.dll'),
+        (Join-Path $TargetDir 'coreclr.dll'),
+        (Join-Path $TargetDir 'llama\llama.dll')
+    )
+
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $allUnlocked = $true
+        foreach ($probeFile in $lockProbeFiles) {
+            if (-not (Test-Path -LiteralPath $probeFile -PathType Leaf)) {
+                continue
+            }
+
+            $stream = $null
+            try {
+                $stream = [System.IO.File]::Open(
+                    $probeFile,
+                    [System.IO.FileMode]::Open,
+                    [System.IO.FileAccess]::ReadWrite,
+                    [System.IO.FileShare]::None)
+            } catch [System.IO.IOException] {
+                $allUnlocked = $false
+                break
+            } catch [System.UnauthorizedAccessException] {
+                $allUnlocked = $false
+                break
+            } finally {
+                if ($null -ne $stream) {
+                    $stream.Dispose()
+                }
+            }
+        }
+
+        if ($allUnlocked) {
+            return
+        }
+
+        Start-Sleep -Milliseconds 100
+    }
+
+    throw "Timed out waiting for file locks to clear in $TargetDir"
+}
+
+function Enter-TargetDirectoryLock {
+    param([Parameter(Mandatory)][string]$TargetDir)
+
+    $normalized = $TargetDir.TrimEnd('\', '/').ToLowerInvariant()
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($normalized)
+    $hashBytes = [System.Security.Cryptography.SHA256]::HashData($bytes)
+    $hashHex = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').Substring(0, 16)
+    $mutexName = 'Local\VoiceInput_BundleLock_{0}' -f $hashHex
+
+    $mutex = [System.Threading.Mutex]::new($false, $mutexName)
+    $acquired = $false
+    try {
+        try {
+            $acquired = $mutex.WaitOne(0)
+        } catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
+        }
+
+        if (-not $acquired) {
+            $mutex.Dispose()
+            throw "Another voice-input build or deploy is already operating on $TargetDir"
+        }
+
+        return $mutex
+    } catch {
+        if (-not $acquired) {
+            $mutex.Dispose()
+        }
+        throw
+    }
+}
+
+function Exit-TargetDirectoryLock {
+    param([System.Threading.Mutex]$Mutex)
+
+    if ($null -eq $Mutex) {
+        return
+    }
+    try {
+        $Mutex.ReleaseMutex()
+    } catch {
+        # Ignore release error if already released.
+    } finally {
+        $Mutex.Dispose()
+    }
+}
+
+function Test-WorkerCommandTargetsDir {
+    param(
+        [string]$CommandLine,
+        [Parameter(Mandatory)][string]$TargetDir
+    )
+
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+        return $false
+    }
+    if ($CommandLine -inotmatch '(?:^|\s)-m\s+worker(?:\s|$)') {
+        return $false
+    }
+
+    $cfgMatch = [regex]::Match($CommandLine, '(?:^|\s)--config(?:=|\s+)(?:"([^"]+)"|(\S+))', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if (-not $cfgMatch.Success) {
+        return $false
+    }
+
+    $rawCfgPath = if ($cfgMatch.Groups[1].Success) { $cfgMatch.Groups[1].Value } else { $cfgMatch.Groups[2].Value }
+    if ([string]::IsNullOrWhiteSpace($rawCfgPath) -or -not [System.IO.Path]::IsPathRooted($rawCfgPath)) {
+        return $false
+    }
+
+    try {
+        $fullCfgPath = [System.IO.Path]::GetFullPath($rawCfgPath)
+    } catch {
+        return $false
+    }
+
+    return Test-PathIsSameOrDescendant -Candidate $fullCfgPath -Base $TargetDir
+}
+
+function Stop-VerifiedProcess {
+    param(
+        [Parameter(Mandatory)][int]$ProcessId,
+        [Parameter(Mandatory)][string]$ExpectedName,
+        $ExpectedCreationDate
+    )
+
+    $live = @(Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = {0}' -f $ProcessId))
+    if ($live.Count -eq 0) {
+        return
+    }
+
+    $proc = $live[0]
+    if (-not ([string]$proc.Name).Equals($ExpectedName, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return
+    }
+    if ($null -ne $ExpectedCreationDate -and $proc.CreationDate -ne $ExpectedCreationDate) {
+        return
+    }
+
+    Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+}
+
+function Stop-RunningTargetInstances {
+    param([Parameter(Mandatory)][string]$TargetDir)
+
+    if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) {
+        return @()
+    }
+
+    $currentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    $expectedExePath = [System.IO.Path]::GetFullPath((Join-Path $TargetDir 'VoiceInput.exe'))
+
+    # Fail closed on process discovery errors instead of silently assuming nothing is running.
+    $candidates = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'VoiceInput.exe'")
+    $matchingFrontends = @()
+    foreach ($proc in $candidates) {
+        if ([int]$proc.SessionId -ne $currentSessionId) {
+            continue
+        }
+
+        $exePath = [string]$proc.ExecutablePath
+        if ([string]::IsNullOrWhiteSpace($exePath)) {
+            if ($null -ne (Get-Process -Id ([int]$proc.ProcessId) -ErrorAction SilentlyContinue)) {
+                throw ('Unable to inspect running VoiceInput.exe (PID={0}) in this session (possibly elevated). Exit it manually before building.' -f $proc.ProcessId)
+            }
+            continue
+        }
+
+        $fullExe = [System.IO.Path]::GetFullPath($exePath)
+        if ($fullExe -ieq $expectedExePath) {
+            $matchingFrontends += $proc
+        }
+    }
+
+    $trackedTargets = @()
+    $stoppedFrontendPids = @()
+    $trackedPidSet = [System.Collections.Generic.HashSet[int]]::new()
+
+    foreach ($proc in $matchingFrontends) {
+        $procId = [int]$proc.ProcessId
+        if ($trackedPidSet.Add($procId)) {
+            $stoppedFrontendPids += $procId
+            $trackedTargets += [pscustomobject]@{
+                Pid          = $procId
+                Name         = [string]$proc.Name
+                CreationDate = $proc.CreationDate
+                Role         = 'frontend'
+            }
+        }
+    }
+
+    # Match child or stray Python worker processes strictly by --config path inside TargetDir.
+    $pythonProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'")
+    $strayWorkerTargets = @()
+    foreach ($pyProc in $pythonProcs) {
+        if ([int]$pyProc.SessionId -ne $currentSessionId) {
+            continue
+        }
+
+        $pyPid = [int]$pyProc.ProcessId
+        $cmdLine = [string]$pyProc.CommandLine
+        $isChildOfTarget = $stoppedFrontendPids -contains ([int]$pyProc.ParentProcessId)
+        $matchesTargetConfig = Test-WorkerCommandTargetsDir -CommandLine $cmdLine -TargetDir $TargetDir
+
+        if ($matchesTargetConfig -and $trackedPidSet.Add($pyPid)) {
+            $entry = [pscustomobject]@{
+                Pid          = $pyPid
+                Name         = [string]$pyProc.Name
+                CreationDate = $pyProc.CreationDate
+                Role         = if ($isChildOfTarget) { 'child-worker' } else { 'stray-worker' }
+            }
+            $trackedTargets += $entry
+            if (-not $isChildOfTarget) {
+                $strayWorkerTargets += $entry
+            }
+        }
+    }
+
+    foreach ($entry in $trackedTargets) {
+        if ($entry.Role -eq 'frontend') {
+            Write-Host ('Stopping running VoiceInput instance (PID={0}) before build...' -f $entry.Pid)
+            Stop-VerifiedProcess -ProcessId $entry.Pid -ExpectedName $entry.Name -ExpectedCreationDate $entry.CreationDate
+        }
+    }
+    foreach ($entry in $strayWorkerTargets) {
+        Write-Host ('Stopping stray worker process (PID={0}) targeting {1}...' -f $entry.Pid, $TargetDir)
+        Stop-VerifiedProcess -ProcessId $entry.Pid -ExpectedName $entry.Name -ExpectedCreationDate $entry.CreationDate
+    }
+
+    if ($trackedTargets.Count -gt 0) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        $fallbackStopAttempted = $false
+
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $stillAlive = @($trackedTargets | Where-Object {
+                $null -ne (Get-Process -Id $_.Pid -ErrorAction SilentlyContinue)
+            })
+            if ($stillAlive.Count -eq 0) {
+                break
+            }
+
+            if (-not $fallbackStopAttempted -and [DateTime]::UtcNow -gt $deadline.AddSeconds(-7)) {
+                $fallbackStopAttempted = $true
+                foreach ($alive in $stillAlive) {
+                    Stop-VerifiedProcess -ProcessId $alive.Pid -ExpectedName $alive.Name -ExpectedCreationDate $alive.CreationDate
+                }
+            }
+
+            Start-Sleep -Milliseconds 100
+        }
+
+        $remaining = @($trackedTargets | Where-Object {
+            $null -ne (Get-Process -Id $_.Pid -ErrorAction SilentlyContinue)
+        })
+        if ($remaining.Count -gt 0) {
+            $remainingList = ($remaining | ForEach-Object { $_.Pid }) -join ', '
+            throw ('Timed out waiting for VoiceInput/worker process(es) to exit: PID {0}' -f $remainingList)
+        }
+    }
+
+    # Always verify target files are unlocked before mutating, even if no process was matched.
+    Wait-TargetFilesUnlocked -TargetDir $TargetDir
+    return @($stoppedFrontendPids)
 }
 
 function Copy-WorkerSource {
@@ -187,89 +493,165 @@ $resolvedOutputDir = if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 
 Assert-SafeOutputDirectory -TargetDir $resolvedOutputDir -RepoRoot $repoRoot
 
-Write-Host "Building voice-input Option B bundle ($Configuration) -> $resolvedOutputDir"
+$targetLock = Enter-TargetDirectoryLock -TargetDir $resolvedOutputDir
+try {
+    $null = Stop-RunningTargetInstances -TargetDir $resolvedOutputDir
 
-if (Test-Path -LiteralPath $resolvedOutputDir) {
-    Remove-Item -LiteralPath $resolvedOutputDir -Recurse -Force
-}
-$null = New-Item -ItemType Directory -Path $resolvedOutputDir -Force
+    Write-Host "Building voice-input Option B bundle ($Configuration) -> $resolvedOutputDir"
 
-# 1. Publish framework-dependent .NET 10 WinExe (no bundled runtime or PyInstaller).
-$publishArgs = @(
-    'publish',
-    $csprojPath,
-    '-c', $Configuration,
-    '--no-self-contained',
-    '-o', $resolvedOutputDir,
-    '--nologo'
-)
-& dotnet @publishArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "dotnet publish failed with exit code $LASTEXITCODE"
-}
+    $keptRuntimeDirs = @()
+    if ($Clean -or -not (Test-Path -LiteralPath $resolvedOutputDir)) {
+        if (Test-Path -LiteralPath $resolvedOutputDir) {
+            Remove-Item -LiteralPath $resolvedOutputDir -Recurse -Force
+        }
+        $null = New-Item -ItemType Directory -Path $resolvedOutputDir -Force
+    } else {
+        $existingEntries = @(Get-ChildItem -LiteralPath $resolvedOutputDir -Force)
+        foreach ($entry in $existingEntries) {
+            if ($entry.PSIsContainer -and $preservedRuntimeDirNames -contains $entry.Name.ToLowerInvariant()) {
+                Assert-NoReparsePoint -TargetPath $entry.FullName
+                $keptRuntimeDirs += $entry.Name
+                continue
+            }
 
-$publishedExe = Join-Path $resolvedOutputDir 'VoiceInput.exe'
-if (-not (Test-Path -LiteralPath $publishedExe -PathType Leaf)) {
-    throw "Expected published executable was not found: $publishedExe"
-}
+            if ($PreserveConfig) {
+                if (-not $entry.PSIsContainer -and $entry.Name -ieq 'config.json') {
+                    Assert-NoReparsePoint -TargetPath $entry.FullName
+                    continue
+                }
+                if ($entry.PSIsContainer -and $entry.Name -ieq 'config') {
+                    Assert-NoReparsePoint -TargetPath $entry.FullName
+                    continue
+                }
+            }
 
-# 2. Stage slim Python worker source without __pycache__ or bytecode files.
-$workerSource = Join-Path $repoRoot 'worker'
-$workerDest = Join-Path $resolvedOutputDir 'worker'
-Copy-WorkerSource -SourceDir $workerSource -DestinationDir $workerDest
-
-# 3. Stage Option B uv lockfiles, notices, default configuration, wordlists, and deploy.ps1.
-$rootFiles = @(
-    'pyproject.toml',
-    'uv.lock',
-    '.python-version',
-    'LICENSE',
-    'THIRD_PARTY_NOTICES.md',
-    'config.json'
-)
-foreach ($fileName in $rootFiles) {
-    $srcPath = Join-Path $repoRoot $fileName
-    if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
-        throw "Required release file is missing: $srcPath"
+            Remove-Item -LiteralPath $entry.FullName -Recurse -Force
+        }
     }
-    Copy-Item -LiteralPath $srcPath -Destination (Join-Path $resolvedOutputDir $fileName) -Force
-}
 
-$configDestDir = Join-Path $resolvedOutputDir 'config'
-$null = New-Item -ItemType Directory -Path $configDestDir -Force
-$configFiles = @(
-    'config\hot.txt',
-    'config\hot-rule.txt'
-)
-foreach ($relConfig in $configFiles) {
-    $srcPath = Join-Path $repoRoot $relConfig
-    if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
-        throw "Required wordlist file is missing: $srcPath"
+    # 1. Publish multi-file self-contained .NET 10 win-x64 WinExe (no bundled Python runtime or PyInstaller).
+    $publishArgs = @(
+        'publish',
+        $csprojPath,
+        '-c', $Configuration,
+        '-r', 'win-x64',
+        '--self-contained', 'true',
+        '-o', $resolvedOutputDir,
+        '--nologo'
+    )
+    & dotnet @publishArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet publish failed with exit code $LASTEXITCODE"
     }
-    $leaf = Split-Path -Leaf $relConfig
-    Copy-Item -LiteralPath $srcPath -Destination (Join-Path $configDestDir $leaf) -Force
+
+    $publishedExe = Join-Path $resolvedOutputDir 'VoiceInput.exe'
+    if (-not (Test-Path -LiteralPath $publishedExe -PathType Leaf)) {
+        throw "Expected published executable was not found: $publishedExe"
+    }
+    $publishedCoreClr = Join-Path $resolvedOutputDir 'coreclr.dll'
+    if (-not (Test-Path -LiteralPath $publishedCoreClr -PathType Leaf)) {
+        throw "Expected self-contained .NET runtime library was not found: $publishedCoreClr"
+    }
+
+    # 2. Stage slim Python worker source without __pycache__ or bytecode files.
+    $workerSource = Join-Path $repoRoot 'worker'
+    $workerDest = Join-Path $resolvedOutputDir 'worker'
+    Copy-WorkerSource -SourceDir $workerSource -DestinationDir $workerDest
+
+    # 3. Stage Option B uv lockfiles, notices, default configuration, wordlists, and deploy.ps1.
+    $rootFiles = @(
+        'pyproject.toml',
+        'uv.lock',
+        '.python-version',
+        'LICENSE',
+        'THIRD_PARTY_NOTICES.md',
+        'config.json'
+    )
+    foreach ($fileName in $rootFiles) {
+        $srcPath = Join-Path $repoRoot $fileName
+        if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
+            throw "Required release file is missing: $srcPath"
+        }
+        $destPath = Join-Path $resolvedOutputDir $fileName
+        if ($PreserveConfig -and $fileName -ieq 'config.json' -and (Test-Path -LiteralPath $destPath -PathType Leaf)) {
+            Write-Host "Preserving existing $destPath"
+            continue
+        }
+        Copy-Item -LiteralPath $srcPath -Destination $destPath -Force
+    }
+
+    $configDestDir = Join-Path $resolvedOutputDir 'config'
+    $null = New-Item -ItemType Directory -Path $configDestDir -Force
+    $configFiles = @(
+        'config\hot.txt',
+        'config\hot-rule.txt'
+    )
+    foreach ($relConfig in $configFiles) {
+        $srcPath = Join-Path $repoRoot $relConfig
+        if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
+            throw "Required wordlist file is missing: $srcPath"
+        }
+        $leaf = Split-Path -Leaf $relConfig
+        $destPath = Join-Path $configDestDir $leaf
+        if ($PreserveConfig -and (Test-Path -LiteralPath $destPath -PathType Leaf)) {
+            Assert-NoReparsePoint -TargetPath $destPath
+            Write-Host "Preserving existing $destPath"
+            continue
+        }
+        Copy-Item -LiteralPath $srcPath -Destination $destPath -Force
+    }
+
+    $deployScriptSrc = Join-Path $repoRoot 'scripts\deploy.ps1'
+    if (-not (Test-Path -LiteralPath $deployScriptSrc -PathType Leaf)) {
+        throw "Required deployment script is missing: $deployScriptSrc"
+    }
+    Copy-Item -LiteralPath $deployScriptSrc -Destination (Join-Path $resolvedOutputDir 'deploy.ps1') -Force
+
+    # 4. Sanity-verify Option B packaging invariants on staged app files (excluding preserved runtime dirs).
+    $stagedEntries = @(Get-ChildItem -LiteralPath $resolvedOutputDir -Force | Where-Object {
+        -not ($_.PSIsContainer -and $preservedRuntimeDirNames -contains $_.Name.ToLowerInvariant())
+    })
+
+    $stagedAllItems = @()
+    foreach ($entry in $stagedEntries) {
+        $stagedAllItems += $entry
+        if ($entry.PSIsContainer) {
+            $stagedAllItems += @(Get-ChildItem -LiteralPath $entry.FullName -Recurse -Force)
+        }
+    }
+
+    $allowedStagedTopDirs = @('worker', 'config', 'en-us')
+    $unexpectedTopDirs = @($stagedEntries | Where-Object {
+        $_.PSIsContainer -and $allowedStagedTopDirs -notcontains $_.Name.ToLowerInvariant()
+    })
+    if ($unexpectedTopDirs.Count -gt 0) {
+        $dirNames = ($unexpectedTopDirs | ForEach-Object { $_.Name }) -join ', '
+        throw "Staged bundle contains unexpected top-level directories (expected only en-US satellite resources if any): $dirNames"
+    }
+
+    $forbiddenArtifacts = @($stagedAllItems | Where-Object {
+        ($_.PSIsContainer -and $_.Name -ieq '__pycache__') -or
+        (-not $_.PSIsContainer -and (
+            $_.Extension -iin @('.pyc', '.pyo', '.onnx', '.gguf') -or
+            $_.Name -ilike 'python3*.dll'
+        ))
+    })
+    if ($forbiddenArtifacts.Count -gt 0) {
+        $names = ($forbiddenArtifacts | ForEach-Object { $_.FullName }) -join ', '
+        throw "Staged bundle contains forbidden artifacts: $names"
+    }
+
+    $stagedFiles = @($stagedAllItems | Where-Object { -not $_.PSIsContainer })
+    $totalBytes = ($stagedFiles | Measure-Object -Property Length -Sum).Sum
+    $totalMb = [Math]::Round($totalBytes / 1MB, 2)
+    $stagedDeployPath = Join-Path $resolvedOutputDir 'deploy.ps1'
+
+    Write-Host ('Staged {0} app files ({1} MB) into {2}' -f $stagedFiles.Count, $totalMb, $resolvedOutputDir)
+    if ($keptRuntimeDirs.Count -gt 0) {
+        $keptList = $keptRuntimeDirs -join ', '
+        Write-Host "Preserved existing runtime directories: $keptList"
+    }
+    Write-Host "Next step: pwsh -File $stagedDeployPath"
+} finally {
+    Exit-TargetDirectoryLock -Mutex $targetLock
 }
-
-$deployScriptSrc = Join-Path $repoRoot 'scripts\deploy.ps1'
-if (-not (Test-Path -LiteralPath $deployScriptSrc -PathType Leaf)) {
-    throw "Required deployment script is missing: $deployScriptSrc"
-}
-Copy-Item -LiteralPath $deployScriptSrc -Destination (Join-Path $resolvedOutputDir 'deploy.ps1') -Force
-
-# 4. Sanity-verify Option B packaging invariants on the staged bundle.
-$forbiddenArtifacts = @(Get-ChildItem -LiteralPath $resolvedOutputDir -Recurse -Force | Where-Object {
-    ($_.PSIsContainer -and $_.Name -ieq '__pycache__') -or
-    (-not $_.PSIsContainer -and $_.Extension -iin @('.pyc', '.pyo', '.onnx', '.gguf'))
-})
-if ($forbiddenArtifacts.Count -gt 0) {
-    $names = ($forbiddenArtifacts | ForEach-Object { $_.FullName }) -join ', '
-    throw "Staged bundle contains forbidden artifacts: $names"
-}
-
-$stagedFiles = @(Get-ChildItem -LiteralPath $resolvedOutputDir -Recurse -File -Force)
-$totalBytes = ($stagedFiles | Measure-Object -Property Length -Sum).Sum
-$totalMb = [Math]::Round($totalBytes / 1MB, 2)
-$stagedDeployPath = Join-Path $resolvedOutputDir 'deploy.ps1'
-
-Write-Host ('Staged {0} files ({1} MB) into {2}' -f $stagedFiles.Count, $totalMb, $resolvedOutputDir)
-Write-Host "Next step: pwsh -File $stagedDeployPath"

@@ -1,36 +1,11 @@
-# Hotword list for phoneme-based RAG substitution (mixed Chinese and English)
-# Matches above the configured threshold are replaced automatically.
+# Hotword list for phoneme-based RAG substitution (mixed Chinese and English).
+# Matches above postprocess.hot_thresh in config.json are replaced automatically.
 # Lines starting with # are comments and ignored.
-# One hotword per line; use | to add aliases.
-# Optionally append ~~~ followed by |-separated blacklist terms to block false replacements.
+# Add one hotword per line; use | to add pronunciation aliases:
+#   TargetTerm | Alias One | Alias Two
+# Optionally append ~~~ followed by |-separated blacklist terms to block false replacements in context:
+#   TargetTerm | Alias ~~~ Blacklist Context 1 | Blacklist Context 2
 
-# ====== Correction Examples ======
-CapsWriter | Caps Rider
-Paraformer | performer 
-SenseVoice-small
-Fun-ASR-Nano | 放 ASR Nano
-Qwen3-ASR | 千问ASR | 千问3ASR
-Qwen3-TTS | 千问TTS | 千问3TTS
-Claude | 克劳德 | 克劳得
-Claude Code | cloud cold | cloud code
-我家鸽鸽
-config_client.py | config_client 点 py | config_client
-config_server.py | config_server 点 py | config_server
-Llama.cpp | 拉马点 CPP
-
-
-# ====== Domain Terms ======
-CUDA | 酷的 | kuda 
-PyTorch
-TensorRT
-DirectML
-TensorFlow
-Transformer
 Kusto
 子会话
 主会话
-
-# ====== Custom Phrase Examples ======
-18200006666 | 我的手机号 | input my phone
-上海市浦东新区张江高科技园区 | input my address
-hello@example.com | 我的邮箱 | input my email

@@ -88,7 +88,7 @@ def load_config(config_path: str | Path) -> WorkerConfig:
     log_raw = data.get("logging", {})
 
     model = ModelConfig(
-        dir=_resolve_path(model_raw.get("dir", "models/Qwen3-ASR/Qwen3-ASR-1.7B"), base_dir),
+        dir=_resolve_path(model_raw.get("dir", "models/Qwen3-ASR-1.7B"), base_dir),
         encoder_frontend=str(model_raw.get("encoder_frontend", "qwen3_asr_encoder_frontend.onnx")),
         encoder_backend=str(model_raw.get("encoder_backend", "qwen3_asr_encoder_backend.onnx")),
         llm_gguf=str(model_raw.get("llm_gguf", "qwen3_asr_llm.gguf")),

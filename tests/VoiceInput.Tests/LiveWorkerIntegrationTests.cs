@@ -35,6 +35,7 @@ public sealed class LiveWorkerIntegrationTests
         try
         {
             JsonNode rootNode = JsonNode.Parse(File.ReadAllText(repoConfigPath))!;
+            PatchLiveRuntimePaths(rootNode, baseConfig.BaseDirectory);
             rootNode["logging"]!["level"] = "INFO";
             rootNode["logging"]!["dir"] = tempLogDir;
             File.WriteAllText(tempConfigPath, rootNode.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
@@ -170,8 +171,8 @@ public sealed class LiveWorkerIntegrationTests
                 // 5. RELOAD_HOTWORDS without restarting the model (PID stays identical).
                 ReadyPayload reloadAck = await manager.ReloadHotwordsAsync();
                 Assert.Equal("reloaded", reloadAck.Status);
-                Assert.True(reloadAck.HotwordCount > 0);
-                Assert.True(reloadAck.RuleCount > 0);
+                Assert.Equal(3, reloadAck.HotwordCount);
+                Assert.Equal(5, reloadAck.RuleCount);
                 Assert.Equal(workerPid, manager.WorkerProcessId);
 
                 // 6. Graceful SHUTDOWN.
@@ -211,12 +212,21 @@ public sealed class LiveWorkerIntegrationTests
     public async Task ForceKillParentProcess_JobObjectImmediatelyTerminatesWorker(string modeArg)
     {
         string repoConfigPath = AppConfig.LocateConfigPath();
+        AppConfig baseConfig = AppConfig.Load(repoConfigPath);
         string harnessExe = Path.Combine(AppContext.BaseDirectory, "JobKillTestHarness.exe");
         Assert.True(File.Exists(harnessExe), $"Missing JobKillTestHarness at '{harnessExe}'.");
 
+        string tempConfigPath = Path.Combine(baseConfig.BaseDirectory, $".tmp_jobkill_test_{Guid.NewGuid():N}.json");
+        JsonNode rootNode = JsonNode.Parse(File.ReadAllText(repoConfigPath))!;
+        if (string.IsNullOrEmpty(modeArg))
+        {
+            PatchLiveRuntimePaths(rootNode, baseConfig.BaseDirectory);
+        }
+        File.WriteAllText(tempConfigPath, rootNode.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+
         string args = string.IsNullOrEmpty(modeArg)
-            ? $"\"{repoConfigPath}\""
-            : $"{modeArg} \"{repoConfigPath}\"";
+            ? $"\"{tempConfigPath}\""
+            : $"{modeArg} \"{tempConfigPath}\"";
 
         using var harness = new SysProcess
         {
@@ -231,11 +241,13 @@ public sealed class LiveWorkerIntegrationTests
             },
         };
 
-        Assert.True(harness.Start());
+        bool started = false;
         int workerPid = 0;
 
         try
         {
+            started = harness.Start();
+            Assert.True(started);
             string? line = await harness.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(25));
             Assert.NotNull(line);
             Assert.StartsWith("WORKER_PID=", line, StringComparison.Ordinal);
@@ -257,7 +269,7 @@ public sealed class LiveWorkerIntegrationTests
         }
         finally
         {
-            if (!harness.HasExited)
+            if (started && !harness.HasExited)
             {
                 try { harness.Kill(entireProcessTree: true); } catch { }
             }
@@ -265,6 +277,7 @@ public sealed class LiveWorkerIntegrationTests
             {
                 try { SysProcess.GetProcessById(workerPid).Kill(); } catch { }
             }
+            if (File.Exists(tempConfigPath)) File.Delete(tempConfigPath);
         }
     }
 
@@ -301,6 +314,91 @@ public sealed class LiveWorkerIntegrationTests
         Assert.True(capture.IsCaptureOpen, "Expected WASAPI capture to open the default capture endpoint.");
         Assert.True(capture.IdlePacketsDrained > 0, "Expected WASAPI capture to drain idle packets.");
         capture.Dispose();
+    }
+
+    // =========================================================================
+    // Live Model & Runtime Fallback Helpers (keeps committed config.json portable)
+    // =========================================================================
+
+    private static void PatchLiveRuntimePaths(JsonNode rootNode, string repoRoot)
+    {
+        JsonObject modelObj = rootNode["model"]!.AsObject();
+        string configuredModelDir = modelObj["dir"]?.GetValue<string>() ?? "models/Qwen3-ASR-1.7B";
+        string[] requiredModels =
+        [
+            modelObj["encoder_frontend"]?.GetValue<string>() ?? "qwen3_asr_encoder_frontend.onnx",
+            modelObj["encoder_backend"]?.GetValue<string>() ?? "qwen3_asr_encoder_backend.onnx",
+            modelObj["llm_gguf"]?.GetValue<string>() ?? "qwen3_asr_llm.gguf",
+        ];
+
+        string resolvedModelDir = ResolveLiveAssetDirectory(
+            repoRoot,
+            configuredModelDir,
+            Path.Combine(repoRoot, "dist", "voice-input", "models", "Qwen3-ASR-1.7B"),
+            requiredModels,
+            "Qwen3-ASR-1.7B model weights");
+        modelObj["dir"] = resolvedModelDir;
+
+        JsonObject runtimeObj = rootNode["runtime"]!.AsObject();
+        string configuredLlamaDir = runtimeObj["llama_bin_dir"]?.GetValue<string>() ?? "llama";
+        string[] requiredLlamaDlls =
+        [
+            "llama.dll",
+            "ggml.dll",
+            "ggml-base.dll",
+            "libomp.dll",
+            "ggml-vulkan.dll",
+            "ggml-cpu-zen4.dll",
+            "ggml-cpu-x64.dll",
+        ];
+        string resolvedLlamaDir = ResolveLiveAssetDirectory(
+            repoRoot,
+            configuredLlamaDir,
+            Path.Combine(repoRoot, "dist", "voice-input", "llama"),
+            requiredLlamaDlls,
+            "llama.cpp DLLs");
+        runtimeObj["llama_bin_dir"] = resolvedLlamaDir;
+    }
+
+    private static string ResolveLiveAssetDirectory(
+        string repoRoot,
+        string configuredPath,
+        string deployedFallbackDir,
+        IReadOnlyList<string> requiredFiles,
+        string assetDescription)
+    {
+        string primary = AppConfig.ResolvePath(configuredPath, repoRoot);
+        if (DirectoryHasAllNonEmptyFiles(primary, requiredFiles))
+        {
+            return primary;
+        }
+
+        if (DirectoryHasAllNonEmptyFiles(deployedFallbackDir, requiredFiles))
+        {
+            return deployedFallbackDir;
+        }
+
+        throw new DirectoryNotFoundException(
+            $"Could not locate {assetDescription} in '{primary}' or '{deployedFallbackDir}'. Run 'pwsh -File scripts\\deploy.ps1' first.");
+    }
+
+    private static bool DirectoryHasAllNonEmptyFiles(string directory, IReadOnlyList<string> requiredFiles)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return false;
+        }
+
+        foreach (string fileName in requiredFiles)
+        {
+            string fullPath = Path.Combine(directory, fileName);
+            if (!File.Exists(fullPath) || new FileInfo(fullPath).Length <= 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // =========================================================================

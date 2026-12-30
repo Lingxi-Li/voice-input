@@ -370,10 +370,91 @@ def _drain_stream(stream, collector: list[str]) -> None:
             pass
 
 
-def benchmark_voice_input(samples_dir: Path, config_path: Path, reps: int) -> dict[str, Any]:
+_REQUIRED_LLAMA_DLLS = (
+    "llama.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "libomp.dll",
+    "ggml-vulkan.dll",
+    "ggml-cpu-zen4.dll",
+    "ggml-cpu-x64.dll",
+)
+
+
+def _dir_has_non_empty_files(directory: Path, file_names: tuple[str, ...]) -> bool:
+    return all((directory / name).is_file() and (directory / name).stat().st_size > 0 for name in file_names)
+
+
+def _prepare_effective_config(
+    config_path: Path,
+    *,
+    hot_path: Path | None = None,
+    hot_rule_path: Path | None = None,
+) -> tuple[Path, Path | None]:
+    """Prepare an effective config, falling back to deployed dist/voice-input only for default repo config.json."""
+    resolved = config_path.resolve()
+    base_dir = resolved.parent
+    is_default_repo_config = resolved == (REPO_ROOT / "config.json").resolve()
+    data = json.loads(resolved.read_text(encoding="utf-8"))
+    model_raw = data.get("model", {})
+    runtime_raw = data.get("runtime", {})
+    changed = False
+
+    def _resolve(raw: str) -> Path:
+        p = Path(raw)
+        return p if p.is_absolute() else (base_dir / p).resolve()
+
+    if is_default_repo_config:
+        model_dir = _resolve(str(model_raw.get("dir", "models/Qwen3-ASR-1.7B")))
+        required_models = (
+            str(model_raw.get("encoder_frontend", "qwen3_asr_encoder_frontend.onnx")),
+            str(model_raw.get("encoder_backend", "qwen3_asr_encoder_backend.onnx")),
+            str(model_raw.get("llm_gguf", "qwen3_asr_llm.gguf")),
+        )
+        if not _dir_has_non_empty_files(model_dir, required_models):
+            deployed_models = REPO_ROOT / "dist" / "voice-input" / "models" / "Qwen3-ASR-1.7B"
+            if _dir_has_non_empty_files(deployed_models, required_models):
+                data.setdefault("model", {})["dir"] = str(deployed_models)
+                changed = True
+
+        llama_dir = _resolve(str(runtime_raw.get("llama_bin_dir", "llama")))
+        if not _dir_has_non_empty_files(llama_dir, _REQUIRED_LLAMA_DLLS):
+            deployed_llama = REPO_ROOT / "dist" / "voice-input" / "llama"
+            if _dir_has_non_empty_files(deployed_llama, _REQUIRED_LLAMA_DLLS):
+                data.setdefault("runtime", {})["llama_bin_dir"] = str(deployed_llama)
+                changed = True
+
+    if hot_path is not None:
+        data.setdefault("postprocess", {})["hot_path"] = str(hot_path.resolve())
+        changed = True
+    if hot_rule_path is not None:
+        data.setdefault("postprocess", {})["hot_rule_path"] = str(hot_rule_path.resolve())
+        changed = True
+
+    if not changed:
+        return resolved, None
+
+    temp_cfg = base_dir / f".tmp_benchmark_{uuid.uuid4().hex}.json"
+    temp_cfg.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return temp_cfg, temp_cfg
+
+
+def benchmark_voice_input(
+    samples_dir: Path,
+    config_path: Path,
+    reps: int,
+    *,
+    hot_path: Path | None = None,
+    hot_rule_path: Path | None = None,
+) -> dict[str, Any]:
     clips = _load_clips(samples_dir)
     cpython_exe, site_packages = _resolve_option_b_python()
     pipe_name = f"voice-input-bench-{uuid.uuid4().hex}"
+    effective_config_path, temp_config_path = _prepare_effective_config(
+        config_path,
+        hot_path=hot_path,
+        hot_rule_path=hot_rule_path,
+    )
 
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT), str(site_packages)])
@@ -390,7 +471,7 @@ def benchmark_voice_input(samples_dir: Path, config_path: Path, reps: int) -> di
             "--pipe",
             pipe_name,
             "--config",
-            str(config_path),
+            str(effective_config_path),
             "--no-file-log",
         ],
         cwd=str(REPO_ROOT),
@@ -514,6 +595,8 @@ def benchmark_voice_input(samples_dir: Path, config_path: Path, reps: int) -> di
             proc.wait(timeout=5.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
+        if temp_config_path is not None and temp_config_path.exists():
+            temp_config_path.unlink()
 
 
 def _within_budget(candidate_ms: float, baseline_ms: float) -> bool:
@@ -604,6 +687,8 @@ def main() -> int:
     parser.add_argument("--samples-dir", type=Path, default=DEFAULT_SAMPLES_DIR)
     parser.add_argument("--legacy-dir", type=Path, default=DEFAULT_LEGACY_DIR)
     parser.add_argument("--config", type=Path, default=REPO_ROOT / "config.json")
+    parser.add_argument("--hot-path", type=Path, default=None)
+    parser.add_argument("--hot-rule-path", type=Path, default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=6016)
     parser.add_argument("--reps", type=int, default=5)
@@ -619,7 +704,13 @@ def main() -> int:
         return 0
 
     if args.target == "voice-input":
-        res = benchmark_voice_input(args.samples_dir, args.config, args.reps)
+        res = benchmark_voice_input(
+            args.samples_dir,
+            args.config,
+            args.reps,
+            hot_path=args.hot_path,
+            hot_rule_path=args.hot_rule_path,
+        )
         if args.out:
             args.out.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
         return 0

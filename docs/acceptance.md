@@ -4,20 +4,23 @@ This document records the verified Stage 3 Option B packaging footprint, idle re
 
 ## 1. Option B Bundle & Disk Footprint
 
-Built with `pwsh -File scripts\build.ps1` (`Release`, `--no-self-contained`) and deployed locally with `pwsh -File scripts\deploy.ps1` (`uv sync --frozen --no-dev`, direct CPython `pythonw.exe` resolution, read-only copy of the 7 minimal `llama.cpp` DLLs, and in-place validation of the external `Qwen3-ASR-1.7B` weights).
+Built with `pwsh -File scripts\build.ps1` (`Release`, `-r win-x64 --self-contained true`, `SatelliteResourceLanguages=en-US`) and deployed locally into `dist\voice-input` with `pwsh -File scripts\deploy.ps1` (`uv sync --frozen --no-dev`, eager CPython `pythonw.exe` validation with dynamic runtime resolution, read-only copy of the 7 minimal `llama.cpp` DLLs, self-contained copy of the 3 `Qwen3-ASR-1.7B` model weights, and zero absolute paths in `config.json`).
 
 | Component | Files | Size (MB) | Notes |
 |---|---:|---:|---|
-| C# `.NET 10` publish (`VoiceInput.*`) | 5 | 0.38 | Framework-dependent `WinExe`, no PyInstaller |
+| C# `.NET 10` self-contained `win-x64` publish (`VoiceInput.exe` + runtime) | 219 | 108.98 | Multi-file self-contained `WinExe` (`en-US` satellite resources only), no bundled Python runtime, no PyInstaller |
 | `worker/` source | 40 | 0.71 | 37 `.py` + 3 `.json` assets, zero `__pycache__`/`.pyc` |
-| `config/` + root lockfiles & scripts | 9 | 0.21 | `hot.txt`, `hot-rule.txt`, `config.json`, `pyproject.toml`, `uv.lock`, `deploy.ps1`, notices |
-| **Pre-deploy release bundle total** | **54** | **1.30** | Zero bundled Python runtime, zero model weights |
+| `config/` + root lockfiles & scripts | 9 | 0.24 | Clean `hot.txt` (3 entries), `hot-rule.txt` (5 rules), portable `config.json`, `pyproject.toml`, `uv.lock`, `deploy.ps1`, notices |
+| **Pre-deploy staged app files total** | **268** | **109.93** | Zero bundled Python runtime, zero model weights, zero unused locale folders |
 | `llama/` minimal DLL subset | 7 | 58.43 | `llama.dll`, `ggml.dll`, `ggml-base.dll`, `libomp.dll`, `ggml-vulkan.dll`, `ggml-cpu-zen4.dll`, `ggml-cpu-x64.dll` |
 | `.venv/` runtime dependencies | 1,818 | 105.18 | 16 packages from 5 locked runtime deps; zero `pytest`, zero bundled `python3*.dll` |
-| **Total deployed footprint (excl. shared 2,010 MB models)** | **1,879** | **164.90** | Legacy `internal/` (196 MB) + `core/` (101 MB) = **297 MB** (`-44.5%`) |
+| **Runtime subtotal (excl. models)** | **2,093** | **273.54** | Legacy `internal/` (196 MB) + `core/` (101 MB) = **297 MB** (`-7.9%`, while including self-contained `.NET 10`) |
+| `models/Qwen3-ASR-1.7B/` self-contained copy | 3 | 2,009.53 | `qwen3_asr_encoder_frontend.onnx`, `qwen3_asr_encoder_backend.onnx`, `qwen3_asr_llm.gguf` |
+| **Total self-contained local install (`dist\voice-input`)** | **2,096** | **2,283.06** | Independent of `C:\apps\CapsWriter-Offline` with zero absolute paths in `config.json` |
 
 - Verified `deploy.ps1` runs identically from both `scripts\deploy.ps1` and the staged `dist\voice-input\deploy.ps1`.
-- Verified fail-fast validation before mutating `.venv`, `llama\`, or `config.json` when any required `llama.cpp` DLL or `Qwen3-ASR-1.7B` model file is missing.
+- Verified fail-fast validation before mutating `.venv`, `llama\`, `models\`, or `config.json` (and before stopping any running instance) when any required `llama.cpp` DLL or `Qwen3-ASR-1.7B` model file is missing.
+- Verified in-place rebuilds via `scripts\rebuild.ps1` preserve `models\`, `.venv\`, `llama\`, and `logs\` by default, stop any running `dist\voice-input\VoiceInput.exe` by PID before updating files, and restart it detached with `READY` verification.
 - Verified `-CreateStartupShortcut` creates `voice-input.lnk` without modifying existing `capswriter_*.lnk` shortcuts.
 
 ## 2. Process, Port, Console, Single-Instance & Idle Resource Comparison
@@ -80,8 +83,8 @@ Completed in Stage 1 (`benchmarks/run_benchmark.py`, 5 repetitions per clip afte
 | `medium.pcm` | 7.66 | 100% exact match | 2,779.3 / 3,138.4 | **2,829.0 / 2,844.1** | `+1.8%` / `-9.4%` |
 | `long.pcm` (2-seg merge) | 74.04 | 100% exact match | 25,935.0 / 26,271.2 | **25,403.3 / 25,608.6** | `-2.1%` / `-2.5%` |
 
-- All three clips passed exact dual-output text equivalence and stayed well within the `+5%` / `+30 ms` latency target.
-- Post-`958a541` worker changes are limited to error-recovery state cleanup in `worker/runtime.py`; ASR inference and post-processing modules are untouched.
+- All three clips passed exact dual-output text equivalence against the matched Stage 1 wordlist baseline and stayed well within the `+5%` / `+30 ms` latency target.
+- These Stage 1 side-by-side numbers are a historical matched-wordlist baseline (re-running side-by-side parity against legacy requires supplying matched `--hot-path` / `--hot-rule-path` files); subsequent worker changes are limited to error-recovery state cleanup in `worker/runtime.py`, empty-replacement rule parsing in `worker/postprocess/hotword/hot_rule.py`, and trimming upstream example entries from default `config/hot.txt` and `config/hot-rule.txt` while leaving ASR inference unchanged.
 
 ### 4.2 Stage 3 Unlocked Desktop End-to-End Injection Latency
 
@@ -107,7 +110,7 @@ Replayed deterministic 16 kHz mono float32 PCM fixtures (`benchmarks/samples/sho
 
 ## 5. Lifecycle, Fault Recovery & Privacy Audit
 
-- **Hotword reload**: `RELOAD_HOTWORDS` reloaded `24` phoneme hotwords and `18` regex rules in `4.94 ms` while keeping the same resident worker PID.
+- **Hotword reload**: `RELOAD_HOTWORDS` reloaded the default wordlists cleanly in `< 5 ms` while keeping the same resident worker PID (initially measured at `4.94 ms` with the Stage 3 baseline of `24` hotwords / `18` rules; re-verified after cleanup with `3` custom hotwords / `5` universal rules).
 - **Stop / Start / Restart**: `StopAsync` transitioned cleanly to `Stopped` with worker exit verified; `StartAsync` and `RestartAsync` launched fresh worker PIDs cleanly with prior PIDs terminated.
 - **Graceful shutdown**: `ShutdownAsync` sent `SHUTDOWN`, logged `Received SHUTDOWN frame` and `Worker exited cleanly` in `dist\voice-input\logs\worker.log`, and exited with zero orphan processes.
 - **Job Object crash/force-kill protection**: Force-killing only the deployed `VoiceInput.exe` (`Kill(entireProcessTree: false)`) immediately terminated the resident `pythonw.exe` worker via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` in `54.6 ms` with zero orphan processes.

@@ -17,11 +17,11 @@ from worker.postprocess.hotword import PhonemeCorrector, RuleCorrector
 from worker.postprocess.zhconv import convert as zhconv_convert
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PROD_HOT_PATH = REPO_ROOT / "config" / "hot.txt"
-PROD_RULE_PATH = REPO_ROOT / "config" / "hot-rule.txt"
+DEFAULT_HOT_PATH = REPO_ROOT / "config" / "hot.txt"
+DEFAULT_RULE_PATH = REPO_ROOT / "config" / "hot-rule.txt"
 
 
-def _make_prod_postprocessor() -> PostProcessor:
+def _make_default_postprocessor() -> PostProcessor:
     cfg = PostprocessConfig(
         format_num=True,
         format_spell=True,
@@ -31,8 +31,8 @@ def _make_prod_postprocessor() -> PostProcessor:
         hot_thresh=0.85,
         hot_similar=0.6,
         hot_rule_enabled=True,
-        hot_path=PROD_HOT_PATH,
-        hot_rule_path=PROD_RULE_PATH,
+        hot_path=DEFAULT_HOT_PATH,
+        hot_rule_path=DEFAULT_RULE_PATH,
         trash_punc="，。,.",
         trash_punc_thresh=8,
     )
@@ -111,10 +111,54 @@ CapsWriter | Caps Rider
     assert corrector.correct("ask cloud to review code").text == "ask Claude to review code"
 
 
-def test_hot_rule_production_baseline_and_reload() -> None:
+def test_empty_hotwords_handled_cleanly(tmp_path: Path) -> None:
+    corrector = PhonemeCorrector(threshold=0.85, similar_threshold=0.6)
+    assert corrector.update_hotwords("AlphaTerm | 阿尔法词\n") == 1
+    assert corrector.correct("使用阿尔法词。").text == "使用AlphaTerm。"
+
+    # Comment-only and truly 0-byte empty hotword lists both clear prior entries cleanly.
+    for empty_content in ("# Comments only\n\n# Another comment\n", ""):
+        assert corrector.update_hotwords(empty_content) == 0
+        res = corrector.correct("使用阿尔法词。")
+        assert res.text == "使用阿尔法词。"
+        assert res.matches == []
+        assert res.similars == []
+
+    hot_file = tmp_path / "hot.txt"
+    rule_file = tmp_path / "hot-rule.txt"
+    hot_file.write_text("", encoding="utf-8")
+    rule_file.write_text(DEFAULT_RULE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+
+    pp = PostProcessor(PostprocessConfig(hot_path=hot_file, hot_rule_path=rule_file), load_files=True)
+    assert pp.reload_wordlists(strict=True) == (0, 5)
+    assert pp.warmup() >= 0.0
+    out = pp.process("測試123中文 /sil [breath]。")
+    assert out.text_normal == "测试 123 中文  "
+    assert out.text_stripped == "测试 123 中文  "
+
+
+def test_hot_rule_engine_and_reload() -> None:
     rules = RuleCorrector()
-    count = rules.update_rules(PROD_RULE_PATH.read_text(encoding="utf-8"))
-    assert count >= 15
+    inline_rules = "\n".join(
+        [
+            "# Inline regex capability fixtures (empty-replacement rules with and without trailing spaces)",
+            "毫安时 = mAh",
+            "赫兹 = Hz",
+            "伏特 = V",
+            "负一 = -1",
+            "欧拉玛 = Ollama",
+            r"\/sil =",
+            r"\[breath\] =   ",
+            r"(^句号[，。]?)|([，。]?句号$) = 。",
+            r"(^问号[，。]?)|([，。]?问号$) = ？",
+            r"(?<=^)[，。]?回车[，。 ]?|(?<=回车)回车[，。 ]?|(?<=回车[，。 ])回车[，。 ]?|[，。]?回车[，。]?(?=回车)|[，。]?回车$ = \n",
+            r"(?<=[\u4e00-\u9fa5])(?=-?\d) = \s",
+            r"(?<=\d)(?=[\u4e00-\u9fa5]) = \s",
+            r"(?<=\d%)(?=[\u4e00-\u9fa5]) = \s",
+        ]
+    )
+    count = rules.update_rules(inline_rules)
+    assert count == 13
 
     assert rules.substitute("电池容量5000毫安时") == "电池容量 5000mAh"
     assert rules.substitute("频率60赫兹") == "频率 60Hz"
@@ -132,6 +176,29 @@ def test_hot_rule_production_baseline_and_reload() -> None:
     new_count = rules.update_rules("foo = bar\n")
     assert new_count == 1
     assert rules.substitute("foo 毫安时") == "bar 毫安时"
+
+
+def test_default_wordlists_baseline() -> None:
+    hot_corrector = PhonemeCorrector(threshold=0.85, similar_threshold=0.6)
+    hot_count = hot_corrector.update_hotwords(DEFAULT_HOT_PATH.read_text(encoding="utf-8"))
+    assert hot_count == 3
+    assert set(hot_corrector.hotwords.keys()) == {"Kusto", "子会话", "主会话"}
+
+    rules = RuleCorrector()
+    rule_count = rules.update_rules(DEFAULT_RULE_PATH.read_text(encoding="utf-8"), strict=True)
+    assert rule_count == 5
+
+    # Universal ASR artifact removal and CJK-numeral spacing rules are active.
+    assert rules.substitute("hello /sil [breath]world") == "hello  world"
+    assert rules.substitute("测试123中文") == "测试 123 中文"
+    assert rules.substitute("温度-5度") == "温度 -5 度"
+    assert rules.substitute("提高50%性能") == "提高 50% 性能"
+
+    # Removed upstream example/author rules must not fire.
+    assert rules.substitute("电池容量5000毫安时") == "电池容量 5000 毫安时"
+    assert rules.substitute("部署欧拉玛模型") == "部署欧拉玛模型"
+    assert rules.substitute("测试句号") == "测试句号"
+    assert rules.substitute("第一行，回车") == "第一行，回车"
 
 
 def test_semantic_unit_counting_and_punctuation_stripping() -> None:
@@ -163,7 +230,19 @@ def test_semantic_unit_counting_and_punctuation_stripping() -> None:
 
 
 def test_full_postprocess_pipeline_order_and_dual_output() -> None:
-    pp = _make_prod_postprocessor()
+    pp = PostProcessor(PostprocessConfig(), load_files=False)
+    pp.update_wordlists_from_text(
+        hot_text="""
+Qwen3-ASR | 千问ASR | 千问3ASR
+Claude | 克劳德
+""",
+        rule_text="""
+毫安时 = mAh
+(^句号[，。]?)|([，。]?句号$) = 。
+(?<=[\\u4e00-\\u9fa5])(?=-?\\d) = \\s
+(?<=\\d)(?=[\\u4e00-\\u9fa5]) = \\s
+""",
+    )
 
     # Short sentence (<= 8 semantic units): ITN + adjust_space + zhconv + hotwords + strip + hot-rule.
     res_short = pp.process("測試一下千問3ASR。")
@@ -193,6 +272,18 @@ def test_full_postprocess_pipeline_order_and_dual_output() -> None:
     res_empty = pp.process("")
     assert res_empty.text_normal == ""
     assert res_empty.text_stripped == ""
+
+    # Default committed wordlists pipeline verification (3 hotwords + 5 universal rules).
+    default_pp = _make_default_postprocessor()
+    res_default = default_pp.process("今天我們在Kusto查詢五千條A P I日誌和子會話 /sil。")
+    assert res_default.text_normal.endswith("。")
+    assert not res_default.text_stripped.endswith("。")
+    assert "Kusto" in res_default.text_normal
+    assert "5000 条" in res_default.text_normal
+    assert "API" in res_default.text_normal
+    assert "子会话" in res_default.text_normal
+    assert "/sil" not in res_default.text_normal
+    assert res_default.text_normal[:-1] == res_default.text_stripped
 
 
 def test_postprocessor_wordlist_reload_from_disk(tmp_path: Path) -> None:
@@ -233,6 +324,12 @@ def test_strict_reload_rejects_invalid_regex_and_missing_file_without_wiping_sta
     assert pp.process("启动阿尔法引擎和旧词。").text_normal == "启动AlphaEngine和新词"
 
     rule_file.write_text("(foo) = \\g<missing>\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        pp.reload_wordlists(strict=True)
+    assert pp.process("启动阿尔法引擎和旧词。").text_normal == "启动AlphaEngine和新词"
+
+    # Empty pattern rule must fail strict reload and preserve prior rules.
+    rule_file.write_text(" = replacement\n", encoding="utf-8")
     with pytest.raises(ValueError):
         pp.reload_wordlists(strict=True)
     assert pp.process("启动阿尔法引擎和旧词。").text_normal == "启动AlphaEngine和新词"

@@ -167,7 +167,8 @@ def test_ipc_roundtrip_reload_cancel_errors_and_shutdown(tmp_path: Path) -> None
     cfg = _make_test_config(tmp_path)
     engine = _MockASREngine(
         responses=[
-            "今天我們使用克勞德測試五千毫安時電池和A P I接口。",
+            "今天我們在Kusto查詢五千條A P I日誌和子會話 /sil。",
+            "启动旧目标名称。",
             "启动旧目标名称。",
         ]
     )
@@ -180,8 +181,8 @@ def test_ipc_roundtrip_reload_cancel_errors_and_shutdown(tmp_path: Path) -> None
         assert ready.task_id == 0
         ready_data = decode_json_payload(ready.payload)
         assert ready_data["status"] == "ready"
-        assert ready_data["hotword_count"] > 0
-        assert ready_data["rule_count"] > 0
+        assert ready_data["hotword_count"] == 3
+        assert ready_data["rule_count"] == 5
         assert engine.warmup_called is True
 
         # 2. Normal dictation round-trip (multiple AUDIO_CHUNK frames + FINAL).
@@ -197,9 +198,11 @@ def test_ipc_roundtrip_reload_cancel_errors_and_shutdown(tmp_path: Path) -> None
         data1 = decode_json_payload(res1.payload)
         assert data1["text_normal"].endswith("。")
         assert not data1["text_stripped"].endswith("。")
-        assert "Claude" in data1["text_normal"]
-        assert "5000mAh" in data1["text_normal"]
+        assert "Kusto" in data1["text_normal"]
+        assert "5000 条" in data1["text_normal"]
         assert "API" in data1["text_normal"]
+        assert "子会话" in data1["text_normal"]
+        assert "/sil" not in data1["text_normal"]
         assert abs(data1["audio_duration_sec"] - 2.0) < 1e-4
 
         # 3. CANCEL discards buffered audio and emits no RESULT.
@@ -238,7 +241,25 @@ def test_ipc_roundtrip_reload_cancel_errors_and_shutdown(tmp_path: Path) -> None
         assert data4["text_normal"] == "运行NewTarget"
         assert data4["text_stripped"] == "运行NewTarget"
 
-        # 7. SHUTDOWN exits cleanly and invokes engine.shutdown().
+        # 7. Reloading a 0-byte empty hot.txt (0 hotwords) succeeds and clears prior aliases.
+        cfg.postprocess.hot_path.write_text("", encoding="utf-8")
+        server.write_frame(Frame(MsgType.RELOAD_HOTWORDS, task_id=100))
+        reloaded_empty = server.read_frame()
+        assert reloaded_empty.msg_type is MsgType.READY
+        assert reloaded_empty.task_id == 100
+        reloaded_empty_data = decode_json_payload(reloaded_empty.payload)
+        assert reloaded_empty_data["status"] == "reloaded"
+        assert reloaded_empty_data["hotword_count"] == 0
+        assert reloaded_empty_data["rule_count"] == 1
+
+        server.write_frame(Frame(MsgType.AUDIO_CHUNK, task_id=5, payload=pcm))
+        server.write_frame(Frame(MsgType.FINAL, task_id=5))
+        res5 = server.read_frame()
+        assert res5.msg_type is MsgType.RESULT
+        assert res5.task_id == 5
+        assert decode_json_payload(res5.payload)["text_normal"] == "运行旧目标名称"
+
+        # 8. SHUTDOWN exits cleanly and invokes engine.shutdown().
         server.write_frame(Frame(MsgType.SHUTDOWN, task_id=0))
         worker_thread.join(timeout=5.0)
         assert not worker_thread.is_alive()
