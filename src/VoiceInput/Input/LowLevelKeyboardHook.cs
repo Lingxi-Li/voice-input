@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using VoiceInput.Native;
+using VoiceInput.Output;
 
 namespace VoiceInput.Input;
 
@@ -14,12 +15,15 @@ public sealed class LowLevelKeyboardHook : IDisposable
     private enum DispatchItemKind : byte
     {
         KeyEvent,
+        DiagnosticSelfTagEvent,
         RestoreCallback,
     }
 
     private readonly record struct DispatchItem(
         DispatchItemKind Kind,
         bool IsKeyDown,
+        uint ScanCode,
+        uint Flags,
         nuint ExtraInfo,
         long TimestampHns,
         Action? Callback);
@@ -30,7 +34,7 @@ public sealed class LowLevelKeyboardHook : IDisposable
         {
             return new System.Threading.Timer(_ =>
             {
-                writer.TryWrite(new DispatchItem(DispatchItemKind.RestoreCallback, false, 0, 0, callback));
+                writer.TryWrite(new DispatchItem(DispatchItemKind.RestoreCallback, false, 0, 0, 0, 0, callback));
             }, null, delay, Timeout.InfiniteTimeSpan);
         }
     }
@@ -38,6 +42,8 @@ public sealed class LowLevelKeyboardHook : IDisposable
     private readonly KeyboardHookStateMachine _stateMachine;
     private readonly AppLogger _logger;
     private readonly Action<long>? _onRawKeyDownArmed;
+    private readonly IForegroundWindowProvider _foregroundWindowProvider;
+    private readonly Func<uint> _synthesizeCapsLockRestore;
     private readonly Channel<DispatchItem> _eventChannel;
     private readonly Win32.LowLevelKeyboardProc _hookProcDelegate;
     private readonly CancellationTokenSource _cts = new();
@@ -54,7 +60,8 @@ public sealed class LowLevelKeyboardHook : IDisposable
     public static LowLevelKeyboardHook Create(
         double holdThresholdSec,
         AppLogger logger,
-        Action<long>? onRawKeyDownArmed = null)
+        Action<long>? onRawKeyDownArmed = null,
+        IForegroundWindowProvider? foregroundWindowProvider = null)
     {
         var channel = Channel.CreateUnbounded<DispatchItem>(new UnboundedChannelOptions
         {
@@ -65,10 +72,20 @@ public sealed class LowLevelKeyboardHook : IDisposable
         var stateMachine = new KeyboardHookStateMachine(
             holdThresholdSec,
             restoreScheduler: new ChannelRestoreScheduler(channel.Writer));
-        return new LowLevelKeyboardHook(stateMachine, channel, logger, onRawKeyDownArmed);
+        return new LowLevelKeyboardHook(
+            stateMachine,
+            channel,
+            logger,
+            onRawKeyDownArmed,
+            foregroundWindowProvider,
+            synthesizeCapsLockRestore: null);
     }
 
-    public LowLevelKeyboardHook(KeyboardHookStateMachine stateMachine, AppLogger logger, Action<long>? onRawKeyDownArmed = null)
+    public LowLevelKeyboardHook(
+        KeyboardHookStateMachine stateMachine,
+        AppLogger logger,
+        Action<long>? onRawKeyDownArmed = null,
+        IForegroundWindowProvider? foregroundWindowProvider = null)
         : this(
             stateMachine,
             Channel.CreateUnbounded<DispatchItem>(new UnboundedChannelOptions
@@ -78,7 +95,30 @@ public sealed class LowLevelKeyboardHook : IDisposable
                 AllowSynchronousContinuations = false,
             }),
             logger,
-            onRawKeyDownArmed)
+            onRawKeyDownArmed,
+            foregroundWindowProvider,
+            synthesizeCapsLockRestore: null)
+    {
+    }
+
+    internal LowLevelKeyboardHook(
+        KeyboardHookStateMachine stateMachine,
+        AppLogger logger,
+        Action<long>? onRawKeyDownArmed,
+        IForegroundWindowProvider? foregroundWindowProvider,
+        Func<uint>? synthesizeCapsLockRestore)
+        : this(
+            stateMachine,
+            Channel.CreateUnbounded<DispatchItem>(new UnboundedChannelOptions
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                AllowSynchronousContinuations = false,
+            }),
+            logger,
+            onRawKeyDownArmed,
+            foregroundWindowProvider,
+            synthesizeCapsLockRestore)
     {
     }
 
@@ -86,12 +126,16 @@ public sealed class LowLevelKeyboardHook : IDisposable
         KeyboardHookStateMachine stateMachine,
         Channel<DispatchItem> channel,
         AppLogger logger,
-        Action<long>? onRawKeyDownArmed)
+        Action<long>? onRawKeyDownArmed,
+        IForegroundWindowProvider? foregroundWindowProvider,
+        Func<uint>? synthesizeCapsLockRestore)
     {
         _stateMachine = stateMachine;
         _eventChannel = channel;
         _logger = logger;
         _onRawKeyDownArmed = onRawKeyDownArmed;
+        _foregroundWindowProvider = foregroundWindowProvider ?? new Win32ForegroundWindowProvider();
+        _synthesizeCapsLockRestore = synthesizeCapsLockRestore ?? SynthesizeCapsLockRestore;
         _hookProcDelegate = HookCallback;
 
         _stateMachine.RestoreCapsLockRequested += OnRestoreCapsLockRequested;
@@ -171,32 +215,68 @@ public sealed class LowLevelKeyboardHook : IDisposable
     {
         if (nCode == Win32.HC_ACTION && lParam != IntPtr.Zero)
         {
-            int msg = unchecked((int)wParam);
-            bool isDown = msg is Win32.WM_KEYDOWN or Win32.WM_SYSKEYDOWN;
-            bool isUp = msg is Win32.WM_KEYUP or Win32.WM_SYSKEYUP;
-
-            if (isDown || isUp)
-            {
-                Win32.KBDLLHOOKSTRUCT* kb = (Win32.KBDLLHOOKSTRUCT*)lParam;
-                if (kb->vkCode == Win32.VK_CAPITAL && kb->dwExtraInfo != Win32.SelfRestoreExtraInfoTag)
-                {
-                    long nowHns = QpcClock.GetTimestampHns();
-                    if (isDown)
-                    {
-                        // Wait-free atomic hint so WASAPI retains first-syllable packets immediately.
-                        _onRawKeyDownArmed?.Invoke(nowHns);
-                    }
-                    _eventChannel.Writer.TryWrite(new DispatchItem(
-                        DispatchItemKind.KeyEvent,
-                        isDown,
-                        kb->dwExtraInfo,
-                        nowHns,
-                        null));
-                }
-            }
+            HandleHookNotification(nCode, unchecked((int)wParam), in *(Win32.KBDLLHOOKSTRUCT*)lParam);
         }
 
         return Win32.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+    }
+
+    /// <summary>
+    /// Hook-thread entry point: filters strictly for VK_CAPITAL and performs zero I/O, locks,
+    /// or Win32 foreground queries.
+    /// </summary>
+    internal void HandleHookNotification(int nCode, int msg, in Win32.KBDLLHOOKSTRUCT kb, long? timestampHns = null)
+    {
+        if (nCode != Win32.HC_ACTION)
+        {
+            return;
+        }
+
+        bool isDown = msg is Win32.WM_KEYDOWN or Win32.WM_SYSKEYDOWN;
+        bool isUp = msg is Win32.WM_KEYUP or Win32.WM_SYSKEYUP;
+        if (!isDown && !isUp)
+        {
+            return;
+        }
+
+        if (kb.vkCode != Win32.VK_CAPITAL)
+        {
+            return;
+        }
+
+        if (kb.dwExtraInfo == Win32.SelfRestoreExtraInfoTag)
+        {
+            // Never arm audio or forward self-tagged events to the state machine.
+            // Enqueue off-thread diagnostic logging only when DEBUG level is enabled.
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _eventChannel.Writer.TryWrite(new DispatchItem(
+                    DispatchItemKind.DiagnosticSelfTagEvent,
+                    isDown,
+                    kb.scanCode,
+                    kb.flags,
+                    kb.dwExtraInfo,
+                    0,
+                    null));
+            }
+            return;
+        }
+
+        long nowHns = timestampHns ?? QpcClock.GetTimestampHns();
+        if (isDown)
+        {
+            // Wait-free atomic hint so WASAPI retains first-syllable packets immediately.
+            _onRawKeyDownArmed?.Invoke(nowHns);
+        }
+
+        _eventChannel.Writer.TryWrite(new DispatchItem(
+            DispatchItemKind.KeyEvent,
+            isDown,
+            kb.scanCode,
+            kb.flags,
+            kb.dwExtraInfo,
+            nowHns,
+            null));
     }
 
     private async Task DispatchLoopAsync(CancellationToken ct)
@@ -205,21 +285,7 @@ public sealed class LowLevelKeyboardHook : IDisposable
         {
             await foreach (DispatchItem item in _eventChannel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                try
-                {
-                    if (item.Kind == DispatchItemKind.RestoreCallback)
-                    {
-                        item.Callback?.Invoke();
-                    }
-                    else
-                    {
-                        _stateMachine.HandleKeyEvent(Win32.VK_CAPITAL, item.IsKeyDown, item.ExtraInfo, item.TimestampHns);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.Error("KeyboardHook", $"Keyboard event handler threw {ex.GetType().Name}.");
-                }
+                ProcessDispatchItem(in item);
             }
         }
         catch (OperationCanceledException)
@@ -228,14 +294,77 @@ public sealed class LowLevelKeyboardHook : IDisposable
         }
     }
 
+    internal int DrainPendingItemsForTests()
+    {
+        int processed = 0;
+        while (_eventChannel.Reader.TryRead(out DispatchItem item))
+        {
+            ProcessDispatchItem(in item);
+            processed++;
+        }
+        return processed;
+    }
+
+    private void ProcessDispatchItem(in DispatchItem item)
+    {
+        try
+        {
+            switch (item.Kind)
+            {
+                case DispatchItemKind.RestoreCallback:
+                    item.Callback?.Invoke();
+                    break;
+
+                case DispatchItemKind.DiagnosticSelfTagEvent:
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                    {
+                        LogKeyEventDebug(in item, isSelfTag: true);
+                    }
+                    break;
+
+                case DispatchItemKind.KeyEvent:
+                    _stateMachine.HandleKeyEvent(Win32.VK_CAPITAL, item.IsKeyDown, item.ExtraInfo, item.TimestampHns);
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                    {
+                        LogKeyEventDebug(in item, isSelfTag: false);
+                    }
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("KeyboardHook", $"Keyboard event handler threw {ex.GetType().Name}.");
+        }
+    }
+
+    private void LogKeyEventDebug(in DispatchItem item, bool isSelfTag)
+    {
+        string dir = item.IsKeyDown ? "Down" : "Up";
+        bool injected = (item.Flags & (Win32.LLKHF_INJECTED | Win32.LLKHF_LOWER_IL_INJECTED)) != 0;
+        string fg = _foregroundWindowProvider.GetForegroundProcessNameOrNone();
+        _logger.Debug(
+            "KeyboardHook",
+            $"VK_CAPITAL dir={dir} scan=0x{item.ScanCode:X2} flags=0x{item.Flags:X2} injected={injected} extraInfo=0x{item.ExtraInfo:X} selfTag={isSelfTag} fg={fg}");
+    }
+
     private void OnRestoreCapsLockRequested()
     {
         try
         {
-            uint sent = SynthesizeCapsLockRestore();
+            uint sent = _synthesizeCapsLockRestore();
+            int winError = sent != 2 ? Marshal.GetLastWin32Error() : 0;
+
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                string fg = _foregroundWindowProvider.GetForegroundProcessNameOrNone();
+                _logger.Debug(
+                    "KeyboardHook",
+                    $"Synthesizing VK_CAPITAL restore (tag=0x{Win32.SelfRestoreExtraInfoTag:X}, fg={fg}, sent={sent}/2)");
+            }
+
             if (sent != 2)
             {
-                _logger.Warning("KeyboardHook", $"CapsLock restore SendInput sent {sent}/2 events (winerror={Marshal.GetLastWin32Error()}).");
+                _logger.Warning("KeyboardHook", $"CapsLock restore SendInput sent {sent}/2 events (winerror={winError}).");
             }
         }
         catch (Exception ex)

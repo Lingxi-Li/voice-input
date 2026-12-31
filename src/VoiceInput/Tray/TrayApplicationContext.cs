@@ -32,6 +32,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _exitItem;
 
     private readonly WorkerManager _worker;
+    private readonly IForegroundWindowProvider _foregroundWindowProvider;
     private readonly WasapiAudioCapture _audioCapture;
     private readonly KeyboardHookStateMachine _keyboardStateMachine;
     private readonly LowLevelKeyboardHook _keyboardHook;
@@ -83,7 +84,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         };
 
         _worker = new WorkerManager(_config, _logger);
-        _textOutput = new TextOutputDispatcher(_config.Output, _logger);
+        _foregroundWindowProvider = new Win32ForegroundWindowProvider();
+        _textOutput = new TextOutputDispatcher(_config.Output, _logger, _foregroundWindowProvider);
         _audioCapture = new WasapiAudioCapture(
             _config.Hotkey.HoldThresholdSec,
             OnAudioChunkReady,
@@ -93,7 +95,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         _keyboardHook = LowLevelKeyboardHook.Create(
             _config.Hotkey.HoldThresholdSec,
             _logger,
-            _audioCapture.ArmCaptureFromHook);
+            _audioCapture.ArmCaptureFromHook,
+            _foregroundWindowProvider);
         _keyboardStateMachine = _keyboardHook.StateMachine;
 
         _outputChannel = Channel.CreateUnbounded<QueuedOutput>(new UnboundedChannelOptions
@@ -208,6 +211,11 @@ public sealed class TrayApplicationContext : ApplicationContext
         Volatile.Write(ref _activeRecordingTaskId, taskId);
         _audioCapture.BeginRecording(taskId, startHns);
         UpdateTrayUi(TrayStatus.Recording);
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            string fg = _foregroundWindowProvider.GetForegroundProcessNameOrNone();
+            _logger.Debug("TrayApp", $"RecordingStarted taskId={taskId} fg={fg}");
+        }
     }
 
     private void OnRecordingCancelled(long endHns)
@@ -219,6 +227,13 @@ public sealed class TrayApplicationContext : ApplicationContext
             _ = _worker.TrySendCancel(cancelled.TaskId);
         }
         RefreshTrayStatus();
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            string fg = _foregroundWindowProvider.GetForegroundProcessNameOrNone();
+            _logger.Debug(
+                "TrayApp",
+                $"RecordingCancelled taskId={cancelled.TaskId} emittedChunk={cancelled.HadEmittedChunk} fg={fg}");
+        }
     }
 
     private void OnRecordingFinished(long endHns)
@@ -228,16 +243,34 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             _audioCapture.ClearArmedCapture();
             RefreshTrayStatus();
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                string fg = _foregroundWindowProvider.GetForegroundProcessNameOrNone();
+                _logger.Debug("TrayApp", $"RecordingFinished taskId=0 totalSamples=0 emittedChunk=False fg={fg}");
+            }
             return;
         }
 
         UpdateTrayUi(TrayStatus.Processing);
 
-        _ = _audioCapture.FinishRecordingAsync(taskId, endHns).ContinueWith(t =>
+        Task<AudioFinishResult> finishTask = _audioCapture.FinishRecordingAsync(taskId, endHns);
+        string? finishFg = _logger.IsEnabled(LogLevel.Debug)
+            ? _foregroundWindowProvider.GetForegroundProcessNameOrNone()
+            : null;
+
+        _ = finishTask.ContinueWith(t =>
         {
             if (t.IsFaulted)
             {
                 _logger.Warning("TrayApp", $"Failed to finalize audio session: {t.Exception?.InnerException?.GetType().Name ?? "Unknown"}");
+            }
+            else if (t.IsCompletedSuccessfully && _logger.IsEnabled(LogLevel.Debug))
+            {
+                AudioFinishResult finished = t.Result;
+                string fg = finishFg ?? _foregroundWindowProvider.GetForegroundProcessNameOrNone();
+                _logger.Debug(
+                    "TrayApp",
+                    $"RecordingFinished taskId={taskId} totalSamples={finished.TotalSamples} emittedChunk={finished.EmittedAnyChunk} fg={fg}");
             }
             RefreshTrayStatus();
         }, TaskScheduler.Default);

@@ -1,5 +1,6 @@
 using VoiceInput.Input;
 using VoiceInput.Native;
+using VoiceInput.Output;
 using Xunit;
 
 namespace VoiceInput.Tests;
@@ -320,5 +321,297 @@ public sealed class KeyboardStateMachineTests
         Assert.Equal(0U, inputs[1].U.ki.dwFlags & KEYEVENTF_SCANCODE);
         Assert.Equal(Win32.KEYEVENTF_KEYUP, inputs[1].U.ki.dwFlags);
         Assert.Equal(Win32.SelfRestoreExtraInfoTag, inputs[1].U.ki.dwExtraInfo);
+    }
+
+    private sealed class CountingForegroundProvider(string processName, bool throwOnQuery = false) : IForegroundWindowProvider
+    {
+        public int CallCount { get; private set; }
+        public string ProcessName { get; set; } = processName;
+        public bool ThrowOnQuery { get; set; } = throwOnQuery;
+
+        public ForegroundWindowInfo GetForegroundWindowInfo()
+        {
+            CallCount++;
+            if (ThrowOnQuery)
+            {
+                throw new InvalidOperationException("Simulated foreground query failure.");
+            }
+            return new ForegroundWindowInfo(new IntPtr(0x1234), 4242, ProcessName);
+        }
+
+        public IntPtr GetForegroundHwnd() => new(0x1234);
+    }
+
+    private static string StripTimestampPrefix(string logLine)
+    {
+        int bracketIndex = logLine.IndexOf('[');
+        Assert.True(bracketIndex > 0, $"Unexpected log line format: {logLine}");
+        return logLine[bracketIndex..];
+    }
+
+    [Fact]
+    public void LowLevelKeyboardHook_DebugLogging_EmitsSelfAndForeignTaggedDiagnosticsWithoutStateOrPrivacyLeak()
+    {
+        string tempLogDir = Path.Combine(Path.GetTempPath(), $"vi_hook_dbg_{Guid.NewGuid():N}");
+        try
+        {
+            var probe = new FakeKeyStateProbe { IsDown = false };
+            var scheduler = new ManualRestoreScheduler();
+            var fgProvider = new CountingForegroundProvider("mstsc.exe");
+            int armedCount = 0, starts = 0, cancels = 0, finishes = 0, restoreCalls = 0;
+
+            using (var logger = new AppLogger(LogLevel.Debug, tempLogDir))
+            using (var sm = new KeyboardHookStateMachine(holdThresholdSec: 0.3, restoreDelayMs: 50, keyStateProbe: probe, restoreScheduler: scheduler))
+            using (var hook = new LowLevelKeyboardHook(
+                sm,
+                logger,
+                onRawKeyDownArmed: _ => armedCount++,
+                foregroundWindowProvider: fgProvider,
+                synthesizeCapsLockRestore: () =>
+                {
+                    restoreCalls++;
+                    return 2U;
+                }))
+            {
+                Assert.True(logger.IsEnabled(LogLevel.Debug));
+                Assert.True(logger.IsEnabled(LogLevel.Info));
+
+                sm.RecordingStarted += _ => starts++;
+                sm.RecordingCancelled += _ => cancels++;
+                sm.RecordingFinished += _ => finishes++;
+
+                // Non-VK_CAPITAL keys must never be enqueued, armed, or logged.
+                var nonCapitalDown = new Win32.KBDLLHOOKSTRUCT { vkCode = 0x41, scanCode = 0x1E, flags = 0, dwExtraInfo = 0 };
+                var nonCapitalUp = new Win32.KBDLLHOOKSTRUCT { vkCode = 0x41, scanCode = 0x1E, flags = 0x80, dwExtraInfo = 0 };
+                var enterDown = new Win32.KBDLLHOOKSTRUCT { vkCode = Win32.VK_RETURN, scanCode = 0x1C, flags = 0, dwExtraInfo = 0 };
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYDOWN, in nonCapitalDown, 10 * Ms);
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYUP, in nonCapitalUp, 20 * Ms);
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYDOWN, in enterDown, 30 * Ms);
+                Assert.Equal(0, hook.DrainPendingItemsForTests());
+                Assert.Equal(0, armedCount);
+                Assert.Equal(0, fgProvider.CallCount);
+
+                // Self-tagged VK_CAPITAL events must NEVER arm audio or trigger state-machine transitions,
+                // and must NOT query foreground on the hook thread (only off-thread during drain).
+                var selfDown = new Win32.KBDLLHOOKSTRUCT
+                {
+                    vkCode = Win32.VK_CAPITAL,
+                    scanCode = 0x3A,
+                    flags = Win32.LLKHF_INJECTED,
+                    dwExtraInfo = Win32.SelfRestoreExtraInfoTag,
+                };
+                var selfUp = new Win32.KBDLLHOOKSTRUCT
+                {
+                    vkCode = Win32.VK_CAPITAL,
+                    scanCode = 0x3A,
+                    flags = Win32.LLKHF_INJECTED | 0x80,
+                    dwExtraInfo = Win32.SelfRestoreExtraInfoTag,
+                };
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYDOWN, in selfDown, 40 * Ms);
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYUP, in selfUp, 50 * Ms);
+                Assert.Equal(0, fgProvider.CallCount);
+                Assert.Equal(0, armedCount);
+
+                Assert.Equal(2, hook.DrainPendingItemsForTests());
+                Assert.Equal(2, fgProvider.CallCount);
+                Assert.Equal(0, starts);
+                Assert.Equal(0, cancels);
+                Assert.Equal(0, finishes);
+                Assert.Equal(0, armedCount);
+
+                // Foreign-tagged injected VK_CAPITAL long press must arm audio, transition state machine,
+                // schedule restore, and emit full diagnostic fields off-thread.
+                nuint foreignTag = 0x4321DCBAU;
+                var foreignDown = new Win32.KBDLLHOOKSTRUCT
+                {
+                    vkCode = Win32.VK_CAPITAL,
+                    scanCode = 0x3A,
+                    flags = Win32.LLKHF_INJECTED,
+                    dwExtraInfo = foreignTag,
+                };
+                var foreignUp = new Win32.KBDLLHOOKSTRUCT
+                {
+                    vkCode = Win32.VK_CAPITAL,
+                    scanCode = 0x3A,
+                    flags = Win32.LLKHF_INJECTED | Win32.LLKHF_LOWER_IL_INJECTED | 0x80,
+                    dwExtraInfo = foreignTag,
+                };
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYDOWN, in foreignDown, 100 * Ms);
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYUP, in foreignUp, 500 * Ms);
+                Assert.Equal(1, armedCount);
+                Assert.Equal(2, fgProvider.CallCount); // Still no hook-thread foreground query.
+
+                Assert.Equal(2, hook.DrainPendingItemsForTests());
+                Assert.Equal(1, starts);
+                Assert.Equal(0, cancels);
+                Assert.Equal(1, finishes);
+                Assert.Equal(1, scheduler.PendingCount);
+
+                scheduler.FireAllPending();
+                Assert.Equal(1, restoreCalls);
+            }
+
+            string[] lines = File.ReadAllLines(Path.Combine(tempLogDir, "frontend.log"));
+            Assert.Equal(5, lines.Length);
+
+            string selfTagHex = $"0x{Win32.SelfRestoreExtraInfoTag:X}";
+            Assert.Equal(
+                $"[DEBUG] KeyboardHook: VK_CAPITAL dir=Down scan=0x3A flags=0x10 injected=True extraInfo={selfTagHex} selfTag=True fg=mstsc.exe",
+                StripTimestampPrefix(lines[0]));
+            Assert.Equal(
+                $"[DEBUG] KeyboardHook: VK_CAPITAL dir=Up scan=0x3A flags=0x90 injected=True extraInfo={selfTagHex} selfTag=True fg=mstsc.exe",
+                StripTimestampPrefix(lines[1]));
+            Assert.Equal(
+                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Down scan=0x3A flags=0x10 injected=True extraInfo=0x4321DCBA selfTag=False fg=mstsc.exe",
+                StripTimestampPrefix(lines[2]));
+            Assert.Equal(
+                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Up scan=0x3A flags=0x92 injected=True extraInfo=0x4321DCBA selfTag=False fg=mstsc.exe",
+                StripTimestampPrefix(lines[3]));
+            Assert.Equal(
+                $"[DEBUG] KeyboardHook: Synthesizing VK_CAPITAL restore (tag={selfTagHex}, fg=mstsc.exe, sent=2/2)",
+                StripTimestampPrefix(lines[4]));
+        }
+        finally
+        {
+            if (Directory.Exists(tempLogDir)) Directory.Delete(tempLogDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LowLevelKeyboardHook_DebugLogging_DefaultsForegroundToNoneOnErrorAndPreservesStateMachine()
+    {
+        string tempLogDir = Path.Combine(Path.GetTempPath(), $"vi_hook_fg_err_{Guid.NewGuid():N}");
+        try
+        {
+            var fgProvider = new CountingForegroundProvider(string.Empty, throwOnQuery: true);
+            int starts = 0, cancels = 0;
+
+            using (var logger = new AppLogger(LogLevel.Debug, tempLogDir))
+            using (var sm = new KeyboardHookStateMachine(holdThresholdSec: 0.3, keyStateProbe: new FakeKeyStateProbe { IsDown = false }))
+            using (var hook = new LowLevelKeyboardHook(
+                sm,
+                logger,
+                onRawKeyDownArmed: null,
+                foregroundWindowProvider: fgProvider,
+                synthesizeCapsLockRestore: () => 2U))
+            {
+                sm.RecordingStarted += _ => starts++;
+                sm.RecordingCancelled += _ => cancels++;
+
+                var hwDown = new Win32.KBDLLHOOKSTRUCT { vkCode = Win32.VK_CAPITAL, scanCode = 0x3A, flags = 0x00, dwExtraInfo = 0 };
+                var hwUp = new Win32.KBDLLHOOKSTRUCT { vkCode = Win32.VK_CAPITAL, scanCode = 0x3A, flags = 0x80, dwExtraInfo = 0 };
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYDOWN, in hwDown, 100 * Ms);
+                Assert.Equal(1, hook.DrainPendingItemsForTests()); // Exercises ThrowOnQuery == true off-thread.
+
+                fgProvider.ThrowOnQuery = false; // Next call returns empty ProcessName.
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYUP, in hwUp, 200 * Ms);
+                Assert.Equal(1, hook.DrainPendingItemsForTests());
+                Assert.Equal(2, fgProvider.CallCount);
+                Assert.Equal(1, starts);
+                Assert.Equal(1, cancels);
+            }
+
+            string[] lines = File.ReadAllLines(Path.Combine(tempLogDir, "frontend.log"));
+            Assert.Equal(2, lines.Length);
+            Assert.Equal(
+                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Down scan=0x3A flags=0x00 injected=False extraInfo=0x0 selfTag=False fg=<none>",
+                StripTimestampPrefix(lines[0]));
+            Assert.Equal(
+                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Up scan=0x3A flags=0x80 injected=False extraInfo=0x0 selfTag=False fg=<none>",
+                StripTimestampPrefix(lines[1]));
+        }
+        finally
+        {
+            if (Directory.Exists(tempLogDir)) Directory.Delete(tempLogDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LowLevelKeyboardHook_InfoLevelDefault_EmitsZeroDebugLinesAndSkipsSelfTagEnqueue()
+    {
+        string tempLogDir = Path.Combine(Path.GetTempPath(), $"vi_hook_info_{Guid.NewGuid():N}");
+        try
+        {
+            var probe = new FakeKeyStateProbe { IsDown = false };
+            var scheduler = new ManualRestoreScheduler();
+            var fgProvider = new CountingForegroundProvider("github.exe");
+            int armedCount = 0, starts = 0, finishes = 0, restoreCalls = 0;
+
+            using (var logger = new AppLogger(LogLevel.Info, tempLogDir))
+            using (var sm = new KeyboardHookStateMachine(holdThresholdSec: 0.3, restoreDelayMs: 50, keyStateProbe: probe, restoreScheduler: scheduler))
+            using (var hook = new LowLevelKeyboardHook(
+                sm,
+                logger,
+                onRawKeyDownArmed: _ => armedCount++,
+                foregroundWindowProvider: fgProvider,
+                synthesizeCapsLockRestore: () =>
+                {
+                    restoreCalls++;
+                    return 2U;
+                }))
+            {
+                Assert.False(logger.IsEnabled(LogLevel.Debug));
+                Assert.True(logger.IsEnabled(LogLevel.Info));
+
+                sm.RecordingStarted += _ => starts++;
+                sm.RecordingFinished += _ => finishes++;
+
+                // Self-tagged events must not even enqueue onto _eventChannel at default INFO level.
+                var selfDown = new Win32.KBDLLHOOKSTRUCT
+                {
+                    vkCode = Win32.VK_CAPITAL,
+                    scanCode = 0x3A,
+                    flags = Win32.LLKHF_INJECTED,
+                    dwExtraInfo = Win32.SelfRestoreExtraInfoTag,
+                };
+                var selfUp = new Win32.KBDLLHOOKSTRUCT
+                {
+                    vkCode = Win32.VK_CAPITAL,
+                    scanCode = 0x3A,
+                    flags = Win32.LLKHF_INJECTED | 0x80,
+                    dwExtraInfo = Win32.SelfRestoreExtraInfoTag,
+                };
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYDOWN, in selfDown, 10 * Ms);
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYUP, in selfUp, 20 * Ms);
+                Assert.Equal(0, hook.DrainPendingItemsForTests());
+                Assert.Equal(0, armedCount);
+
+                // Foreign-tagged long press still works normally with zero DEBUG logging or foreground queries.
+                var foreignDown = new Win32.KBDLLHOOKSTRUCT
+                {
+                    vkCode = Win32.VK_CAPITAL,
+                    scanCode = 0x3A,
+                    flags = Win32.LLKHF_INJECTED,
+                    dwExtraInfo = 0x4321DCBAU,
+                };
+                var foreignUp = new Win32.KBDLLHOOKSTRUCT
+                {
+                    vkCode = Win32.VK_CAPITAL,
+                    scanCode = 0x3A,
+                    flags = Win32.LLKHF_INJECTED | 0x80,
+                    dwExtraInfo = 0x4321DCBAU,
+                };
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYDOWN, in foreignDown, 100 * Ms);
+                hook.HandleHookNotification(Win32.HC_ACTION, Win32.WM_KEYUP, in foreignUp, 500 * Ms);
+                Assert.Equal(2, hook.DrainPendingItemsForTests());
+
+                scheduler.FireAllPending();
+
+                Assert.Equal(1, armedCount);
+                Assert.Equal(1, starts);
+                Assert.Equal(1, finishes);
+                Assert.Equal(1, restoreCalls);
+                Assert.Equal(0, fgProvider.CallCount);
+            }
+
+            string logPath = Path.Combine(tempLogDir, "frontend.log");
+            string logText = File.Exists(logPath) ? File.ReadAllText(logPath) : string.Empty;
+            Assert.DoesNotContain("[DEBUG]", logText, StringComparison.Ordinal);
+            Assert.DoesNotContain("KeyboardHook", logText, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempLogDir)) Directory.Delete(tempLogDir, recursive: true);
+        }
     }
 }

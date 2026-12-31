@@ -66,6 +66,8 @@ internal static class Win32
     public const int WM_SYSKEYDOWN = 0x0104;
     public const int WM_SYSKEYUP = 0x0105;
     public const uint WM_QUIT = 0x0012;
+    public const uint LLKHF_LOWER_IL_INJECTED = 0x00000002;
+    public const uint LLKHF_INJECTED = 0x00000010;
 
     public const ushort VK_RETURN = 0x0D;
     public const ushort VK_SHIFT = 0x10;

@@ -11,6 +11,31 @@ public interface IForegroundWindowProvider
     IntPtr GetForegroundHwnd();
 }
 
+public static class ForegroundWindowProviderExtensions
+{
+    /// <summary>
+    /// Safely queries only the active foreground executable name (never window titles),
+    /// returning "&lt;none&gt;" when unavailable or on error.
+    /// </summary>
+    public static string GetForegroundProcessNameOrNone(this IForegroundWindowProvider? provider)
+    {
+        if (provider is null)
+        {
+            return "<none>";
+        }
+
+        try
+        {
+            string? processName = provider.GetForegroundWindowInfo().ProcessName;
+            return string.IsNullOrWhiteSpace(processName) ? "<none>" : processName;
+        }
+        catch
+        {
+            return "<none>";
+        }
+    }
+}
+
 /// <summary>
 /// Queries the active foreground HWND and process executable name using Win32
 /// GetForegroundWindow, GetWindowThreadProcessId, and QueryFullProcessImageNameW.

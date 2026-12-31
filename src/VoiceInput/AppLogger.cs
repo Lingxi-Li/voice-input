@@ -22,9 +22,16 @@ public sealed class AppLogger : IDisposable
     private readonly object _lock = new();
     private readonly string? _logFilePath;
     private StreamWriter? _writer;
+    private volatile int _minimumLevel;
     private bool _disposed;
 
-    public LogLevel MinimumLevel { get; set; }
+    public LogLevel MinimumLevel
+    {
+        get => (LogLevel)_minimumLevel;
+        set => _minimumLevel = (int)value;
+    }
+
+    public bool IsEnabled(LogLevel level) => level >= MinimumLevel;
 
     public AppLogger(LogLevel minimumLevel = LogLevel.Info, string? logDirectory = null, string fileName = "frontend.log")
     {
@@ -51,7 +58,7 @@ public sealed class AppLogger : IDisposable
 
     public void Log(LogLevel level, string category, string message)
     {
-        if (level < MinimumLevel)
+        if (!IsEnabled(level))
         {
             return;
         }
