@@ -53,7 +53,8 @@ internal sealed class ThreadingTimerScheduler : IRestoreScheduler
 /// Pure, deterministic CapsLock (VK_CAPITAL) hold-to-dictate state machine.
 ///
 /// Key invariants:
-/// - Self-capture is prevented exclusively via SelfRestoreExtraInfoTag (never by rejecting generic LLKHF_INJECTED).
+/// - State-machine self-capture filtering checks SelfRestoreExtraInfoTag (never rejecting generic LLKHF_INJECTED);
+///   LowLevelKeyboardHook layers a brief generation-scoped restore fallback window upstream for RDP re-injection.
 /// - Short press (&lt; holdThresholdSec) cancels recording and preserves the OS CapsLock toggle.
 /// - Long press (&gt;= holdThresholdSec) finishes recording and schedules a 50ms toggle restore.
 /// - Parity tracking cleanly handles initial CapsLock ON/OFF and rapid re-presses inside the 50ms restore window.
@@ -124,7 +125,7 @@ public sealed class KeyboardHookStateMachine : IDisposable
             return false;
         }
 
-        // Prevent self-capture exclusively via our own dwExtraInfo tag; never reject third-party LLKHF_INJECTED.
+        // State-machine defense-in-depth: ignore our own dwExtraInfo tag without rejecting third-party injected events.
         if (extraInfo == _selfRestoreTag)
         {
             return false;

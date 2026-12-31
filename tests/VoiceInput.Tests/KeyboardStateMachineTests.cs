@@ -323,6 +323,20 @@ public sealed class KeyboardStateMachineTests
         Assert.Equal(Win32.SelfRestoreExtraInfoTag, inputs[1].U.ki.dwExtraInfo);
     }
 
+    [Fact]
+    public void BuildCapsLockRestoreKeyUpInputs_MatchesPynputSemanticsWithoutScancodeFlag()
+    {
+        const uint KEYEVENTF_SCANCODE = 0x0008;
+        Win32.INPUT[] inputs = LowLevelKeyboardHook.BuildCapsLockRestoreKeyUpInputs(Win32.SelfRestoreExtraInfoTag);
+
+        Assert.Single(inputs);
+        Assert.Equal(Win32.INPUT_KEYBOARD, inputs[0].type);
+        Assert.Equal(Win32.VK_CAPITAL, inputs[0].U.ki.wVk);
+        Assert.Equal(0U, inputs[0].U.ki.dwFlags & KEYEVENTF_SCANCODE);
+        Assert.Equal(Win32.KEYEVENTF_KEYUP, inputs[0].U.ki.dwFlags);
+        Assert.Equal(Win32.SelfRestoreExtraInfoTag, inputs[0].U.ki.dwExtraInfo);
+    }
+
     private sealed class CountingForegroundProvider(string processName, bool throwOnQuery = false) : IForegroundWindowProvider
     {
         public int CallCount { get; private set; }
@@ -456,16 +470,16 @@ public sealed class KeyboardStateMachineTests
 
             string selfTagHex = $"0x{Win32.SelfRestoreExtraInfoTag:X}";
             Assert.Equal(
-                $"[DEBUG] KeyboardHook: VK_CAPITAL dir=Down scan=0x3A flags=0x10 injected=True extraInfo={selfTagHex} selfTag=True fg=mstsc.exe",
+                $"[DEBUG] KeyboardHook: VK_CAPITAL dir=Down scan=0x3A flags=0x10 injected=True extraInfo={selfTagHex} suppressed=selfTag fg=mstsc.exe",
                 StripTimestampPrefix(lines[0]));
             Assert.Equal(
-                $"[DEBUG] KeyboardHook: VK_CAPITAL dir=Up scan=0x3A flags=0x90 injected=True extraInfo={selfTagHex} selfTag=True fg=mstsc.exe",
+                $"[DEBUG] KeyboardHook: VK_CAPITAL dir=Up scan=0x3A flags=0x90 injected=True extraInfo={selfTagHex} suppressed=selfTag fg=mstsc.exe",
                 StripTimestampPrefix(lines[1]));
             Assert.Equal(
-                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Down scan=0x3A flags=0x10 injected=True extraInfo=0x4321DCBA selfTag=False fg=mstsc.exe",
+                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Down scan=0x3A flags=0x10 injected=True extraInfo=0x4321DCBA suppressed=none fg=mstsc.exe",
                 StripTimestampPrefix(lines[2]));
             Assert.Equal(
-                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Up scan=0x3A flags=0x92 injected=True extraInfo=0x4321DCBA selfTag=False fg=mstsc.exe",
+                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Up scan=0x3A flags=0x92 injected=True extraInfo=0x4321DCBA suppressed=none fg=mstsc.exe",
                 StripTimestampPrefix(lines[3]));
             Assert.Equal(
                 $"[DEBUG] KeyboardHook: Synthesizing VK_CAPITAL restore (tag={selfTagHex}, fg=mstsc.exe, sent=2/2)",
@@ -514,10 +528,10 @@ public sealed class KeyboardStateMachineTests
             string[] lines = File.ReadAllLines(Path.Combine(tempLogDir, "frontend.log"));
             Assert.Equal(2, lines.Length);
             Assert.Equal(
-                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Down scan=0x3A flags=0x00 injected=False extraInfo=0x0 selfTag=False fg=<none>",
+                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Down scan=0x3A flags=0x00 injected=False extraInfo=0x0 suppressed=none fg=<none>",
                 StripTimestampPrefix(lines[0]));
             Assert.Equal(
-                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Up scan=0x3A flags=0x80 injected=False extraInfo=0x0 selfTag=False fg=<none>",
+                "[DEBUG] KeyboardHook: VK_CAPITAL dir=Up scan=0x3A flags=0x80 injected=False extraInfo=0x0 suppressed=none fg=<none>",
                 StripTimestampPrefix(lines[1]));
         }
         finally

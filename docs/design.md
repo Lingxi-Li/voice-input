@@ -57,7 +57,7 @@ The application uses a strict two-process architecture communicating over a loca
 
 - Register a standard `WH_KEYBOARD_LL` hook on a dedicated message-pump thread without installing any mouse hook.
 - Filter only `vkCode == VK_CAPITAL (0x14)` inside the callback, always invoke `CallNextHookEx` (non-blocking), and perform no disk I/O or blocking work on the hook thread.
-- Prevent self-capture solely by tagging synthesized restore events with a custom `ULONG_PTR dwExtraInfo` value; do not broadly reject `LLKHF_INJECTED`, preserving general compatibility with OS-level key remappers and remote desktop clients without coupling to any third-party tool.
+- Prevent self-capture primarily by tagging synthesized restore events with a custom `ULONG_PTR dwExtraInfo` value, paired with a brief generation-scoped `LLKHF_INJECTED` Down+Up pair filter strictly around our own restore `SendInput` (disarming on repeated KeyDown or physical KeyDown) so remote desktop clients (`mstsc.exe`/`msrdc.exe`) that overwrite `dwExtraInfo` on re-injection do not trigger self-capture; never broadly reject `LLKHF_INJECTED` or couple to any third-party tool.
 - State machine behavior:
   - KeyDown (ignoring key auto-repeat): capture a high-resolution timestamp, enter the recording state, and buffer PCM audio starting from `t = 0`.
   - KeyUp with duration `< 0.3s`: cancel recording silently, send `CANCEL` to the worker, and do not synthesize a restore key.
