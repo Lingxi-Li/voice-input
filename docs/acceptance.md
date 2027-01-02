@@ -21,7 +21,7 @@ Built with `pwsh -File scripts\build.ps1` (`Release`, `-r win-x64 --self-contain
 - Verified `scripts\build.ps1` removes stale legacy multi-file `.NET` DLLs during in-place upgrades and asserts `VoiceInput.exe > 10 MB` with zero loose `.dll`, `.deps.json`, or `.runtimeconfig.json` files in `dist\voice-input` root.
 - Verified `deploy.ps1` runs identically from both `scripts\deploy.ps1` and the staged `dist\voice-input\deploy.ps1`.
 - Verified fail-fast validation before mutating `.venv`, `llama\`, `models\`, or `config.json` (and before stopping any running instance) when any required `llama.cpp` DLL or `Qwen3-ASR-1.7B` model file is missing.
-- Verified in-place rebuilds via `scripts\rebuild.ps1` preserve `models\`, `.venv\`, `llama\`, and `logs\` by default, stop any running `dist\voice-input\VoiceInput.exe` by PID before updating files, and restart it detached with `READY` verification.
+- Verified in-place rebuilds via `scripts\build.ps1` and `scripts\rebuild.ps1` preserve `models\`, `.venv\`, `llama\`, `logs\`, and any saved local `audio.input_device_id` in `config.json` by default (resetting cleanly on `-Clean`), stop any running `dist\voice-input\VoiceInput.exe` by PID before updating files, and (for `scripts\rebuild.ps1`) restart it detached with `READY` verification.
 - Verified `-CreateStartupShortcut` creates `voice-input.lnk` without modifying existing `capswriter_*.lnk` shortcuts.
 
 ## 2. Process, Port, Console, Single-Instance & Idle Resource Comparison
@@ -125,7 +125,7 @@ Applied and verified the P0/P1 accuracy and reliability batch across the Python 
 ## 5. Lifecycle, Fault Recovery & Privacy Audit
 
 - **Hotword reload**: `RELOAD_HOTWORDS` reloaded the default wordlists cleanly in `< 5 ms` while keeping the same resident worker PID (initially measured at `4.94 ms` with the Stage 3 baseline of `24` hotwords / `18` rules; re-verified after cleanup with `3` custom hotwords / `5` universal rules).
-- **Stop / Start / Restart**: `StopAsync` transitioned cleanly to `Stopped` with worker exit verified; `StartAsync` and `RestartAsync` launched fresh worker PIDs cleanly with prior PIDs terminated.
+- **Worker lifecycle & tray menu**: The tray menu exposes `Status`, the dynamic `Input Device` submenu (defaulting to `System Default`, persisted to `audio.input_device_id`, with live switching, System Default fallback, and hot-plug switch-back), `Reload Hotwords & Rules`, `Open Config Folder`, and `Exit`; internal `WorkerManager` `StopAsync`, `StartAsync`, and `RestartAsync` lifecycle and crash-recovery paths remain verified with clean PID transitions and prior PID termination.
 - **Graceful shutdown**: `ShutdownAsync` sent `SHUTDOWN`, logged `Received SHUTDOWN frame` and `Worker exited cleanly` in `dist\voice-input\logs\worker.log`, and exited with zero orphan processes.
 - **Job Object crash/force-kill protection**: Force-killing only the deployed `VoiceInput.exe` (`Kill(entireProcessTree: false)`) immediately terminated the resident `pythonw.exe` worker via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` in `54.6 ms` with zero orphan processes.
 - **Privacy**: Audited both `dist\voice-input\logs\frontend.log` and `dist\voice-input\logs\worker.log` at the default `INFO` level across all runs; zero dictated text appeared in either log.

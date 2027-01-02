@@ -8,6 +8,7 @@ using VoiceInput.Ipc;
 using VoiceInput.Native;
 using VoiceInput.Process;
 using Xunit;
+using Xunit.Abstractions;
 using SysProcess = System.Diagnostics.Process;
 
 namespace VoiceInput.Tests;
@@ -19,6 +20,12 @@ public sealed class LiveWorkerCollection { }
 [Trait("Category", "Live")]
 public sealed class LiveWorkerIntegrationTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public LiveWorkerIntegrationTests(ITestOutputHelper output)
+    {
+        _output = output;
+    }
     [Fact]
     public async Task LiveWorker_FullLifecycle_StrictTwoProcesses_ZeroPorts_IpcFlows_AndPrivacy()
     {
@@ -314,6 +321,96 @@ public sealed class LiveWorkerIntegrationTests
         Assert.True(capture.IsCaptureOpen, "Expected WASAPI capture to open the default capture endpoint.");
         Assert.True(capture.IdlePacketsDrained > 0, "Expected WASAPI capture to drain idle packets.");
         capture.Dispose();
+    }
+
+    [Fact]
+    public async Task WasapiAudioCapture_LiveEnumerateSwitchPreferredAndFallback_WorksCleanly()
+    {
+        using var logger = new AppLogger(LogLevel.Info);
+
+        IReadOnlyList<AudioInputDeviceInfo> devices = WasapiAudioCapture.EnumerateActiveInputDevices(logger);
+        Assert.NotEmpty(devices);
+        foreach (AudioInputDeviceInfo dev in devices)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(dev.Id));
+            Assert.False(string.IsNullOrWhiteSpace(dev.FriendlyName));
+            _output.WriteLine($"Detected WASAPI input device: '{dev.FriendlyName}' (id={dev.Id}, default={dev.IsSystemDefault})");
+        }
+
+        AudioInputDeviceInfo defaultDevice = Assert.Single(devices, static d => d.IsSystemDefault);
+        AudioInputDeviceInfo targetDevice = devices.FirstOrDefault(static d => !d.IsSystemDefault) ?? defaultDevice;
+
+        static async Task WaitForSessionOpenAsync(WasapiAudioCapture cap, long minSessionCount, long minDrained = 0)
+        {
+            long deadline = Environment.TickCount64 + 3000;
+            while (Environment.TickCount64 < deadline &&
+                   !(cap.CaptureSessionCount >= minSessionCount && cap.IsCaptureOpen && cap.IdlePacketsDrained >= minDrained))
+            {
+                await Task.Delay(25);
+            }
+
+            Assert.True(
+                cap.CaptureSessionCount >= minSessionCount,
+                $"Timed out waiting for WASAPI capture session >= {minSessionCount} (actual={cap.CaptureSessionCount}).");
+            Assert.True(cap.IsCaptureOpen, "Timed out waiting for WASAPI capture to open.");
+            Assert.True(
+                cap.IdlePacketsDrained >= minDrained,
+                $"Timed out waiting for IdlePacketsDrained >= {minDrained} (actual={cap.IdlePacketsDrained}).");
+        }
+
+        // 1. Start on System Default -> switch live to specific active device -> switch back to System Default.
+        using (var capture = new WasapiAudioCapture(0.3, (_, _) => { }, logger))
+        {
+            capture.Start();
+            await WaitForSessionOpenAsync(capture, minSessionCount: 1, minDrained: 1);
+
+            Assert.True(capture.IsCaptureOpen);
+            Assert.Equal(string.Empty, capture.PreferredDeviceId);
+            Assert.Equal(defaultDevice.Id, capture.ActiveDeviceId, ignoreCase: true);
+            Assert.False(capture.IsUsingFallbackDefault);
+
+            long beforePin = capture.CaptureSessionCount;
+            capture.SetPreferredDeviceId(targetDevice.Id);
+            await WaitForSessionOpenAsync(capture, minSessionCount: beforePin + 1);
+
+            Assert.True(capture.IsCaptureOpen);
+            Assert.Equal(targetDevice.Id, capture.PreferredDeviceId, ignoreCase: true);
+            Assert.Equal(targetDevice.Id, capture.ActiveDeviceId, ignoreCase: true);
+            Assert.False(capture.IsUsingFallbackDefault);
+
+            long beforeReset = capture.CaptureSessionCount;
+            capture.SetPreferredDeviceId(string.Empty);
+            await WaitForSessionOpenAsync(capture, minSessionCount: beforeReset + 1);
+
+            Assert.True(capture.IsCaptureOpen);
+            Assert.Equal(string.Empty, capture.PreferredDeviceId);
+            Assert.Equal(defaultDevice.Id, capture.ActiveDeviceId, ignoreCase: true);
+            Assert.False(capture.IsUsingFallbackDefault);
+
+            // 2. Live switch to a nonexistent endpoint ID falls back cleanly to System Default.
+            const string missingId = "{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}";
+            long beforeFallback = capture.CaptureSessionCount;
+            long drainedBeforeFallback = capture.IdlePacketsDrained;
+            capture.SetPreferredDeviceId(missingId);
+            await WaitForSessionOpenAsync(capture, minSessionCount: beforeFallback + 1, minDrained: drainedBeforeFallback + 1);
+
+            Assert.True(capture.IsCaptureOpen);
+            Assert.Equal(missingId, capture.PreferredDeviceId, ignoreCase: true);
+            Assert.True(capture.IsUsingFallbackDefault);
+            Assert.Equal(defaultDevice.Id, capture.ActiveDeviceId, ignoreCase: true);
+        }
+
+        // 3. Startup with a nonexistent preferredDeviceId falls back cleanly to System Default.
+        const string startupMissingId = "{0.0.1.00000000}.{ffffffff-ffff-ffff-ffff-ffffffffffff}";
+        using (var fallbackCapture = new WasapiAudioCapture(0.3, (_, _) => { }, logger, preferredDeviceId: startupMissingId))
+        {
+            fallbackCapture.Start();
+            await WaitForSessionOpenAsync(fallbackCapture, minSessionCount: 1, minDrained: 1);
+
+            Assert.True(fallbackCapture.IsCaptureOpen);
+            Assert.True(fallbackCapture.IsUsingFallbackDefault);
+            Assert.Equal(defaultDevice.Id, fallbackCapture.ActiveDeviceId, ignoreCase: true);
+        }
     }
 
     // =========================================================================

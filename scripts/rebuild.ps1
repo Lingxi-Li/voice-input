@@ -7,8 +7,9 @@
     Detects whether VoiceInput.exe is currently running from the target directory, stops it
     cleanly by PID (letting its Windows Job Object terminate the child worker), runs
     scripts\build.ps1 and scripts\deploy.ps1 in-place (preserving models\, .venv\, llama\,
-    and logs\ unless -Clean is specified), and restarts VoiceInput.exe cleanly detached with
-    startup verification if it was previously running (or when -Start is passed).
+    logs\, and any saved audio.input_device_id in config.json unless -Clean is specified),
+    and restarts VoiceInput.exe cleanly detached with startup verification if it was
+    previously running (or when -Start is passed).
 
 .PARAMETER DeployDir
     Target local install directory. Defaults to <repo>\dist\voice-input.

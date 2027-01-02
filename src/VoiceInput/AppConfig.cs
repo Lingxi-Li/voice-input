@@ -1,14 +1,26 @@
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace VoiceInput;
 
 public sealed class AppConfig
 {
+    private static readonly object ConfigWriteLock = new();
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly JsonSerializerOptions IndentedWriteOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
     public string ConfigPath { get; init; } = string.Empty;
     public string BaseDirectory { get; init; } = string.Empty;
     public RuntimeSection Runtime { get; init; } = new();
     public HotkeySection Hotkey { get; init; } = new();
+    public AudioSection Audio { get; init; } = new();
     public OutputSection Output { get; init; } = new();
     public LoggingSection Logging { get; init; } = new();
 
@@ -22,6 +34,11 @@ public sealed class AppConfig
     public sealed class HotkeySection
     {
         public double HoldThresholdSec { get; init; } = 0.3;
+    }
+
+    public sealed class AudioSection
+    {
+        public string InputDeviceId { get; init; } = string.Empty;
     }
 
     public sealed class OutputSection
@@ -46,6 +63,9 @@ public sealed class AppConfig
         [JsonPropertyName("hotkey")]
         public RawHotkey? Hotkey { get; set; }
 
+        [JsonPropertyName("audio")]
+        public RawAudio? Audio { get; set; }
+
         [JsonPropertyName("output")]
         public RawOutput? Output { get; set; }
 
@@ -69,6 +89,12 @@ public sealed class AppConfig
     {
         [JsonPropertyName("hold_threshold_sec")]
         public double? HoldThresholdSec { get; set; }
+    }
+
+    private sealed class RawAudio
+    {
+        [JsonPropertyName("input_device_id")]
+        public string? InputDeviceId { get; set; }
     }
 
     private sealed class RawOutput
@@ -168,6 +194,10 @@ public sealed class AppConfig
             {
                 HoldThresholdSec = holdThreshold,
             },
+            Audio = new AudioSection
+            {
+                InputDeviceId = NormalizeInputDeviceId(raw.Audio?.InputDeviceId),
+            },
             Output = new OutputSection
             {
                 PasteDefault = raw.Output?.PasteDefault ?? false,
@@ -185,6 +215,70 @@ public sealed class AppConfig
                 Dir = logDir,
             },
         };
+    }
+
+    public static string NormalizeInputDeviceId(string? deviceId)
+    {
+        return string.IsNullOrWhiteSpace(deviceId) ? string.Empty : deviceId.Trim();
+    }
+
+    /// <summary>
+    /// Atomically persists <c>audio.input_device_id</c> to <paramref name="configPath"/> while
+    /// preserving all other sections and fields verbatim.
+    /// </summary>
+    public static void SaveInputDeviceId(string configPath, string? inputDeviceId)
+    {
+        if (string.IsNullOrWhiteSpace(configPath))
+        {
+            throw new ArgumentException("Configuration path must not be empty.", nameof(configPath));
+        }
+
+        string normalizedId = NormalizeInputDeviceId(inputDeviceId);
+        if (!string.IsNullOrEmpty(normalizedId) && Path.IsPathRooted(normalizedId))
+        {
+            throw new ArgumentException("Audio input device ID must not be a rooted filesystem path.", nameof(inputDeviceId));
+        }
+
+        string fullPath = Path.GetFullPath(configPath);
+        string dir = Path.GetDirectoryName(fullPath)
+                     ?? throw new InvalidOperationException("Config path has no parent directory.");
+
+        lock (ConfigWriteLock)
+        {
+            string existingJson = File.ReadAllText(fullPath, Encoding.UTF8);
+            JsonNode? parsed = JsonNode.Parse(existingJson);
+            if (parsed is not JsonObject root)
+            {
+                throw new InvalidDataException($"Configuration file does not contain a root JSON object: {fullPath}");
+            }
+
+            if (root["audio"] is JsonObject audioObj)
+            {
+                audioObj["input_device_id"] = normalizedId;
+            }
+            else
+            {
+                root["audio"] = new JsonObject
+                {
+                    ["input_device_id"] = normalizedId,
+                };
+            }
+
+            string updatedJson = root.ToJsonString(IndentedWriteOptions) + Environment.NewLine;
+            string tempPath = Path.Combine(dir, $".{Path.GetFileName(fullPath)}.tmp.{Guid.NewGuid():N}");
+            try
+            {
+                File.WriteAllText(tempPath, updatedJson, Utf8NoBom);
+                File.Move(tempPath, fullPath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try { File.Delete(tempPath); } catch { }
+                }
+            }
+        }
     }
 
     public static string ResolvePath(string rawPath, string baseDir)

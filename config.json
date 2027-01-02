@@ -20,6 +20,9 @@
   "hotkey": {
     "hold_threshold_sec": 0.3
   },
+  "audio": {
+    "input_device_id": ""
+  },
   "segmentation": {
     "seg_duration_sec": 60.0,
     "seg_overlap_sec": 4.0

@@ -50,7 +50,7 @@ Build the single-file compressed self-contained `.NET 10` (`win-x64`, `PublishSi
 pwsh -File scripts\build.ps1
 ```
 
-When rebuilding in-place into an existing `dist\voice-input`, `scripts\build.ps1` automatically stops any running `VoiceInput.exe` from that directory by PID, removes stale root-level build artifacts, and preserves heavy runtime directories (`models\`, `.venv\`, `llama\`, `logs\`) by default.
+When rebuilding in-place into an existing `dist\voice-input`, `scripts\build.ps1` automatically stops any running `VoiceInput.exe` from that directory by PID, removes stale root-level build artifacts, preserves heavy runtime directories (`models\`, `.venv\`, `llama\`, `logs\`), and carries over any existing non-empty `audio.input_device_id` from `dist\voice-input\config.json` by default.
 Pass `-Clean` to wipe the entire output directory for a fresh bundle, or `-PreserveConfig` to retain customized `config.json`, `config\hot.txt`, and `config\hot-rule.txt` files during an in-place rebuild.
 
 Deploy locally using `uv` (`uv sync --frozen --no-dev`) to install only the 5 locked top-level runtime dependencies (16 packages total including transitive dependencies, excluding `pytest`), eagerly validate that `.venv\pyvenv.cfg` resolves to an underlying CPython `pythonw.exe` interpreter, copy the verified 7 minimal `llama.cpp` DLLs into `dist\voice-input\llama\`, copy the 3 `Qwen3-ASR-1.7B` model files into `dist\voice-input\models\Qwen3-ASR-1.7B\` (skipping unchanged files unless `-ForceCopyModels` is set), and verify that deployed `config.json` contains zero absolute paths:
@@ -68,7 +68,7 @@ For day-to-day updates to the local `dist\voice-input` installation, run the one
 pwsh -File scripts\rebuild.ps1
 ```
 
-`scripts\rebuild.ps1` records whether `dist\voice-input\VoiceInput.exe` was running, stops it cleanly by PID (letting its Windows Job Object terminate the child worker), runs `scripts\build.ps1` and `scripts\deploy.ps1` in-place while preserving `models\`, `.venv\`, `llama\`, and `logs\`, and restarts `dist\voice-input\VoiceInput.exe` cleanly detached with startup `READY` verification if it was previously running (pass `-Start` to launch even when previously stopped, `-NoRestart` to keep it stopped, or `-PreserveConfig` to retain local edits in `config.json` and `config\hot*.txt`).
+`scripts\rebuild.ps1` records whether `dist\voice-input\VoiceInput.exe` was running, stops it cleanly by PID (letting its Windows Job Object terminate the child worker), runs `scripts\build.ps1` and `scripts\deploy.ps1` in-place while preserving `models\`, `.venv\`, `llama\`, `logs\`, and any saved `audio.input_device_id` in `config.json`, and restarts `dist\voice-input\VoiceInput.exe` cleanly detached with startup `READY` verification if it was previously running (pass `-Start` to launch even when previously stopped, `-NoRestart` to keep it stopped, or `-PreserveConfig` to retain all local edits in `config.json` and `config\hot*.txt`).
 
 Exit any running legacy `CapsWriter-Offline` client before launching `VoiceInput.exe`, and disable or remove legacy `capswriter_client.lnk` and `capswriter_server.lnk` Startup shortcuts before enabling `-CreateStartupShortcut` so both tools do not autostart and collide on `VK_CAPITAL` after the next login.
 Launch the deployed two-process app with no console window:
@@ -80,10 +80,10 @@ Start-Process dist\voice-input\VoiceInput.exe -WorkingDirectory dist\voice-input
 ## Tray & Configuration
 
 - Hold `CapsLock` (`>= 0.3s`) to dictate and release to inject text; short presses (`< 0.3s`) toggle CapsLock normally without triggering dictation.
-- Use the single system tray menu to inspect worker status (`Starting`, `Ready`, `Recording`, `Processing`, `Stopped`, `Error`), reload `config/hot.txt` and `config/hot-rule.txt` without restarting the model, restart or stop/start the worker, open the configuration folder, or exit cleanly (sending `SHUTDOWN` with a Windows Job Object fallback guaranteeing zero orphan worker processes).
-- Committed `config.json` contains zero absolute paths (`model.dir = "models/Qwen3-ASR-1.7B"`, `runtime.llama_bin_dir = "llama"`, and empty `runtime.python_executable` / `runtime.python_site_packages` auto-resolved dynamically at startup from `<app_root>\.venv\pyvenv.cfg`).
+- Use the single system tray menu to inspect worker status (`Starting`, `Ready`, `Recording`, `Processing`, `Stopped`, `Error`), choose the WASAPI microphone from the dynamic `Input Device` submenu (defaulting to `System Default`, switching live without restarting the worker, falling back to `System Default` if a pinned device is unavailable, and switching back automatically when it reconnects), reload `config/hot.txt` and `config/hot-rule.txt` without restarting the model, open the configuration folder, or exit cleanly (sending `SHUTDOWN` with a Windows Job Object fallback guaranteeing zero orphan worker processes).
+- Committed `config.json` contains zero absolute paths (`model.dir = "models/Qwen3-ASR-1.7B"`, `runtime.llama_bin_dir = "llama"`, `audio.input_device_id = ""` for System Default, and empty `runtime.python_executable` / `runtime.python_site_packages` auto-resolved dynamically at startup from `<app_root>\.venv\pyvenv.cfg`).
 - Default wordlists strip upstream `HaujetZhao/CapsWriter-Offline` example and author entries, keeping only the 3 custom hotwords (`Kusto`, `子会话`, `主会话`) in `config/hot.txt` and the 5 universal ASR marker cleanup and CJK-numeral spacing rules in `config/hot-rule.txt`.
-- Adjust model paths, `hold_threshold_sec`, post-processing options, `paste_apps`, `trash_punc_apps`, and `logging.level` (default `INFO`, never logging dictated text) in `config.json`.
+- Adjust model paths, `hold_threshold_sec`, `audio.input_device_id`, post-processing options, `paste_apps`, `trash_punc_apps`, and `logging.level` (default `INFO`, never logging dictated text) in `config.json`.
 
 ## Development & Test
 

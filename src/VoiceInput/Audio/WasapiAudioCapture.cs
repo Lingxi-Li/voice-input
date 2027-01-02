@@ -1,9 +1,12 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using VoiceInput.Input;
 using VoiceInput.Native;
 
 namespace VoiceInput.Audio;
+
+public sealed record AudioInputDeviceInfo(string Id, string FriendlyName, bool IsSystemDefault);
 
 /// <summary>
 /// Always-on, shared-mode, event-driven WASAPI audio capture engine targeting 16 kHz mono float32.
@@ -16,12 +19,15 @@ namespace VoiceInput.Audio;
 ///   while keyboard dispatch is in flight.
 /// - Serializes rapid-repress session finalization so a prior task's remaining AUDIO_CHUNK and FINAL
 ///   are strictly emitted before any new task's audio begins.
-/// - Subscribes to IMMNotificationClient (with zero blocking work in COM callbacks) to follow
-///   default microphone changes and hot-plug events, and recovers from AUDCLNT_E_DEVICE_INVALIDATED.
+/// - Subscribes to IMMNotificationClient (with zero blocking work in COM callbacks) to support
+///   pinned preferred input devices, automatic System Default fallback/recovery, and hot-plug events,
+///   and recovers from AUDCLNT_E_DEVICE_INVALIDATED.
 /// </summary>
 public sealed class WasapiAudioCapture : IDisposable
 {
     private const uint CLSCTX_ALL = 0x17;
+    private const uint STGM_READ = 0x00000000;
+    private const ushort VT_LPWSTR = 31;
     private const uint AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000;
     private const uint AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000;
     private const uint AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000;
@@ -34,6 +40,12 @@ public sealed class WasapiAudioCapture : IDisposable
     private const int AUDCLNT_E_DEVICE_INVALIDATED = unchecked((int)0x88890004);
     private const int AUDCLNT_E_SERVICE_NOT_RUNNING = unchecked((int)0x88890010);
     private const int E_NOTFOUND = unchecked((int)0x80070490);
+
+    private const int DeviceChangeReasonStateChanged = 0x1;
+    private const int DeviceChangeReasonDeviceAdded = 0x2;
+    private const int DeviceChangeReasonDeviceRemoved = 0x4;
+    private const int DeviceChangeReasonDefaultChanged = 0x8;
+    private const int DeviceChangeReasonPreferredSelected = 0x10;
 
     private const ushort WAVE_FORMAT_PCM = 1;
     private const ushort WAVE_FORMAT_IEEE_FLOAT = 3;
@@ -50,6 +62,11 @@ public sealed class WasapiAudioCapture : IDisposable
     private static readonly Guid IID_IAudioCaptureClient = new("C8ADBD64-E71E-48A0-A4DE-185C395CD317");
     private static readonly Guid KSDATAFORMAT_SUBTYPE_PCM = new("00000001-0000-0010-8000-00AA00389B71");
     private static readonly Guid KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = new("00000003-0000-0010-8000-00AA00389B71");
+    private static readonly PropertyKey PKEY_Device_FriendlyName = new()
+    {
+        FormatId = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"),
+        PropertyId = 14,
+    };
 
     private readonly record struct StagedPacket(float[] Samples, int FrameCount, long StartHns, bool IsSilent, bool TimestampValid);
 
@@ -76,14 +93,17 @@ public sealed class WasapiAudioCapture : IDisposable
     private uint _pendingFinishTaskId;
     private TaskCompletionSource<AudioFinishResult>? _pendingFinishTcs;
     private AudioResampler? _activeResampler;
+    private string _preferredDeviceId;
     private string? _activeDeviceId;
+    private bool _isUsingFallbackDefault;
     private int _deviceChangeReasonFlags;
     private long _idlePacketsDrained;
+    private long _captureSessionCount;
 
-    private IntPtr _stopEvent;
-    private IntPtr _audioEvent;
-    private IntPtr _deviceChangeEvent;
-    private IntPtr _controlEvent;
+    private SafeWaitHandle? _stopEvent;
+    private SafeWaitHandle? _audioEvent;
+    private SafeWaitHandle? _deviceChangeEvent;
+    private SafeWaitHandle? _controlEvent;
 
     private Thread? _captureThread;
     private bool _disposed;
@@ -93,19 +113,137 @@ public sealed class WasapiAudioCapture : IDisposable
 
     public bool IsUsingAutoConvert { get; private set; }
     public bool IsCaptureOpen => Volatile.Read(ref _isCaptureOpen);
+    public string PreferredDeviceId => Volatile.Read(ref _preferredDeviceId);
+    public string? ActiveDeviceId => Volatile.Read(ref _activeDeviceId);
+    public bool IsUsingFallbackDefault => Volatile.Read(ref _isUsingFallbackDefault);
     internal long IdlePacketsDrained => Volatile.Read(ref _idlePacketsDrained);
+    internal long CaptureSessionCount => Volatile.Read(ref _captureSessionCount);
 
     public WasapiAudioCapture(
         double holdThresholdSec,
         Action<uint, byte[]> onAudioChunk,
         AppLogger logger,
         int streamChunkMs = 160,
-        Action<AudioFinishResult>? onSessionFinished = null)
+        Action<AudioFinishResult>? onSessionFinished = null,
+        string? preferredDeviceId = null)
     {
         _logger = logger;
         _onAudioChunk = onAudioChunk;
         _onSessionFinished = onSessionFinished;
+        _preferredDeviceId = AudioDeviceRoutingPolicy.NormalizeDeviceId(preferredDeviceId);
         _sessionBuffer = new AudioSessionBuffer(holdThresholdSec, streamChunkMs);
+    }
+
+    public void SetPreferredDeviceId(string? deviceId)
+    {
+        string normalized = AudioDeviceRoutingPolicy.NormalizeDeviceId(deviceId);
+        string previous = Interlocked.Exchange(ref _preferredDeviceId, normalized);
+        if (AudioDeviceRoutingPolicy.ShouldSignalPreferredDeviceChange(
+                previous,
+                normalized,
+                IsCaptureOpen,
+                IsUsingFallbackDefault))
+        {
+            Interlocked.Or(ref _deviceChangeReasonFlags, DeviceChangeReasonPreferredSelected);
+            SignalEvent(Volatile.Read(ref _deviceChangeEvent));
+        }
+    }
+
+    /// <summary>
+    /// Enumerates all currently active (<c>DEVICE_STATE_ACTIVE</c>) WASAPI audio capture endpoints.
+    /// Safe to invoke from STA UI threads or MTA background/test threads; returns an empty list on failure.
+    /// </summary>
+    public static IReadOnlyList<AudioInputDeviceInfo> EnumerateActiveInputDevices(AppLogger? logger = null)
+    {
+        IMMDeviceEnumerator? enumerator = null;
+        IMMDeviceCollection? collection = null;
+
+        try
+        {
+            Type? enumType = Type.GetTypeFromCLSID(CLSID_MMDeviceEnumerator);
+            if (enumType is null)
+            {
+                logger?.Warning("WasapiCapture", "Failed to resolve CLSID_MMDeviceEnumerator while enumerating input devices.");
+                return [];
+            }
+
+            enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType)!;
+
+            string? defaultDeviceId = null;
+            IMMDevice? defaultDevice = null;
+            try
+            {
+                int defHr = enumerator.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eConsole, out defaultDevice);
+                if (defHr >= 0 && defaultDevice is not null && defaultDevice.GetId(out string defId) >= 0)
+                {
+                    defaultDeviceId = defId;
+                }
+            }
+            finally
+            {
+                ReleaseComQuietly(defaultDevice);
+            }
+
+            int enumHr = enumerator.EnumAudioEndpoints(
+                EDataFlow.eCapture,
+                AudioDeviceRoutingPolicy.DeviceStateActive,
+                out collection);
+            if (enumHr < 0 || collection is null)
+            {
+                logger?.Warning("WasapiCapture", $"EnumAudioEndpoints failed (HRESULT=0x{enumHr:X8}).");
+                return [];
+            }
+
+            int countHr = collection.GetCount(out uint count);
+            if (countHr < 0 || count == 0)
+            {
+                return [];
+            }
+
+            var devices = new List<AudioInputDeviceInfo>((int)count);
+            for (uint i = 0; i < count; i++)
+            {
+                IMMDevice? dev = null;
+                try
+                {
+                    if (collection.Item(i, out dev) < 0 || dev is null)
+                    {
+                        continue;
+                    }
+
+                    if (dev.GetId(out string devId) < 0 || string.IsNullOrWhiteSpace(devId))
+                    {
+                        continue;
+                    }
+
+                    string friendlyName = TryReadFriendlyName(dev) ?? devId;
+                    bool isDefault = !string.IsNullOrEmpty(defaultDeviceId) &&
+                                     string.Equals(devId, defaultDeviceId, StringComparison.OrdinalIgnoreCase);
+                    devices.Add(new AudioInputDeviceInfo(devId, friendlyName, isDefault));
+                }
+                finally
+                {
+                    ReleaseComQuietly(dev);
+                }
+            }
+
+            devices.Sort(static (a, b) =>
+            {
+                int cmp = StringComparer.CurrentCultureIgnoreCase.Compare(a.FriendlyName, b.FriendlyName);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Id, b.Id);
+            });
+            return devices;
+        }
+        catch (Exception ex)
+        {
+            logger?.Warning("WasapiCapture", $"Failed to enumerate active audio input devices ({ex.GetType().Name}).");
+            return [];
+        }
+        finally
+        {
+            ReleaseComQuietly(collection);
+            ReleaseComQuietly(enumerator);
+        }
     }
 
     public void Start()
@@ -115,13 +253,13 @@ public sealed class WasapiAudioCapture : IDisposable
             return;
         }
 
-        _stopEvent = Win32.CreateEventW(IntPtr.Zero, true, false, null);
-        _audioEvent = Win32.CreateEventW(IntPtr.Zero, false, false, null);
-        _deviceChangeEvent = Win32.CreateEventW(IntPtr.Zero, false, false, null);
-        _controlEvent = Win32.CreateEventW(IntPtr.Zero, false, false, null);
+        _stopEvent = new SafeWaitHandle(Win32.CreateEventW(IntPtr.Zero, true, false, null), ownsHandle: true);
+        _audioEvent = new SafeWaitHandle(Win32.CreateEventW(IntPtr.Zero, false, false, null), ownsHandle: true);
+        _deviceChangeEvent = new SafeWaitHandle(Win32.CreateEventW(IntPtr.Zero, false, false, null), ownsHandle: true);
+        _controlEvent = new SafeWaitHandle(Win32.CreateEventW(IntPtr.Zero, false, false, null), ownsHandle: true);
 
-        if (_stopEvent == IntPtr.Zero || _audioEvent == IntPtr.Zero ||
-            _deviceChangeEvent == IntPtr.Zero || _controlEvent == IntPtr.Zero)
+        if (_stopEvent.IsInvalid || _audioEvent.IsInvalid ||
+            _deviceChangeEvent.IsInvalid || _controlEvent.IsInvalid)
         {
             int err = Marshal.GetLastWin32Error();
             CloseAllEvents();
@@ -401,6 +539,7 @@ public sealed class WasapiAudioCapture : IDisposable
     {
         var tcs = new TaskCompletionSource<AudioFinishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         long expectedGen;
+        SafeWaitHandle? controlEvent = Volatile.Read(ref _controlEvent);
 
         lock (_sessionLock)
         {
@@ -416,7 +555,7 @@ public sealed class WasapiAudioCapture : IDisposable
                 return Task.FromResult(new AudioFinishResult(0, 0, false));
             }
 
-            if (!IsCaptureOpen || _controlEvent == IntPtr.Zero)
+            if (!IsCaptureOpen || controlEvent is null || controlEvent.IsClosed || controlEvent.IsInvalid)
             {
                 AudioFinishResult immediate = FinalizeCurrentSessionLocked();
                 return Task.FromResult(immediate);
@@ -428,7 +567,7 @@ public sealed class WasapiAudioCapture : IDisposable
             _pendingFinishTcs = tcs;
         }
 
-        Win32.SetEvent(_controlEvent);
+        SignalEvent(controlEvent);
 
         // Safety timeout (~75ms) ensures KeyUp never stalls if audio hardware stopped signaling.
         _ = Task.Delay(FinishSafetyTimeoutMs).ContinueWith(_ =>
@@ -518,9 +657,34 @@ public sealed class WasapiAudioCapture : IDisposable
     {
         IMMDeviceEnumerator? enumerator = null;
         DeviceNotificationClient? notificationClient = null;
+        SafeWaitHandle? stopWaitHandle = Volatile.Read(ref _stopEvent);
+        SafeWaitHandle? audioWaitHandle = Volatile.Read(ref _audioEvent);
+        SafeWaitHandle? deviceChangeWaitHandle = Volatile.Read(ref _deviceChangeEvent);
+        SafeWaitHandle? controlWaitHandle = Volatile.Read(ref _controlEvent);
+
+        bool stopRef = false;
+        bool audioRef = false;
+        bool deviceChangeRef = false;
+        bool controlRef = false;
 
         try
         {
+            if (stopWaitHandle is null || audioWaitHandle is null ||
+                deviceChangeWaitHandle is null || controlWaitHandle is null)
+            {
+                return;
+            }
+
+            stopWaitHandle.DangerousAddRef(ref stopRef);
+            audioWaitHandle.DangerousAddRef(ref audioRef);
+            deviceChangeWaitHandle.DangerousAddRef(ref deviceChangeRef);
+            controlWaitHandle.DangerousAddRef(ref controlRef);
+
+            IntPtr stopHandle = stopWaitHandle.DangerousGetHandle();
+            IntPtr audioHandle = audioWaitHandle.DangerousGetHandle();
+            IntPtr deviceChangeHandle = deviceChangeWaitHandle.DangerousGetHandle();
+            IntPtr controlHandle = controlWaitHandle.DangerousGetHandle();
+
             Type? enumType = Type.GetTypeFromCLSID(CLSID_MMDeviceEnumerator);
             if (enumType is null)
             {
@@ -531,15 +695,13 @@ public sealed class WasapiAudioCapture : IDisposable
             enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType)!;
             notificationClient = new DeviceNotificationClient(
                 () => Volatile.Read(ref _activeDeviceId),
+                () => Volatile.Read(ref _preferredDeviceId),
                 () => IsCaptureOpen,
+                () => IsUsingFallbackDefault,
                 reasonFlag =>
                 {
                     Interlocked.Or(ref _deviceChangeReasonFlags, reasonFlag);
-                    IntPtr ev = Volatile.Read(ref _deviceChangeEvent);
-                    if (ev != IntPtr.Zero)
-                    {
-                        Win32.SetEvent(ev);
-                    }
+                    SignalEvent(Volatile.Read(ref _deviceChangeEvent));
                 });
 
             int regHr = enumerator.RegisterEndpointNotificationCallback(notificationClient);
@@ -549,11 +711,17 @@ public sealed class WasapiAudioCapture : IDisposable
             }
 
             int retryBackoffMs = 500;
-            while (!IsStopSignaled())
+            while (!IsStopSignaled(stopHandle))
             {
                 LogPendingDeviceChangeReasons();
-                bool shouldRetryImmediately = RunSingleCaptureSession(enumerator, ref retryBackoffMs);
-                if (IsStopSignaled())
+                bool shouldRetryImmediately = RunSingleCaptureSession(
+                    enumerator,
+                    stopHandle,
+                    audioHandle,
+                    deviceChangeHandle,
+                    controlHandle,
+                    ref retryBackoffMs);
+                if (IsStopSignaled(stopHandle))
                 {
                     break;
                 }
@@ -561,14 +729,20 @@ public sealed class WasapiAudioCapture : IDisposable
                 if (!shouldRetryImmediately)
                 {
                     uint waitRc = Win32.WaitForMultipleObjects(
-                        2, [_stopEvent, _deviceChangeEvent], false, (uint)retryBackoffMs);
+                        2, [stopHandle, deviceChangeHandle], false, (uint)retryBackoffMs);
                     if (waitRc == Win32.WAIT_OBJECT_0 || waitRc == Win32.WAIT_FAILED)
                     {
                         break;
                     }
-                    retryBackoffMs = Math.Min(3000, retryBackoffMs * 2);
+                    retryBackoffMs = waitRc == Win32.WAIT_OBJECT_0 + 1
+                        ? 500
+                        : Math.Min(3000, retryBackoffMs * 2);
                 }
             }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposed before capture thread could pin synchronization handles.
         }
         catch (Exception ex)
         {
@@ -581,15 +755,12 @@ public sealed class WasapiAudioCapture : IDisposable
             {
                 try { enumerator.UnregisterEndpointNotificationCallback(notificationClient); } catch { }
             }
-            if (enumerator is not null)
-            {
-                try { Marshal.ReleaseComObject(enumerator); } catch { }
-            }
+            ReleaseComQuietly(enumerator);
 
-            if (Volatile.Read(ref _disposed))
-            {
-                CloseAllEvents();
-            }
+            if (controlRef) controlWaitHandle!.DangerousRelease();
+            if (deviceChangeRef) deviceChangeWaitHandle!.DangerousRelease();
+            if (audioRef) audioWaitHandle!.DangerousRelease();
+            if (stopRef) stopWaitHandle!.DangerousRelease();
         }
     }
 
@@ -603,37 +774,145 @@ public sealed class WasapiAudioCapture : IDisposable
         _logger.Info("WasapiCapture", $"Audio capture endpoint change notification received (flags=0x{flags:X}).");
     }
 
-    private bool RunSingleCaptureSession(IMMDeviceEnumerator enumerator, ref int retryBackoffMs)
+    private bool RunSingleCaptureSession(
+        IMMDeviceEnumerator enumerator,
+        IntPtr stopHandle,
+        IntPtr audioHandle,
+        IntPtr deviceChangeHandle,
+        IntPtr controlHandle,
+        ref int retryBackoffMs)
     {
         IMMDevice? device = null;
         IAudioClient? audioClient = null;
         IAudioCaptureClient? captureClient = null;
+        AudioResampler? resampler = null;
+        bool autoConvert = false;
 
         try
         {
-            int hr = enumerator.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eConsole, out device);
-            if (hr < 0 || device is null)
+            string preferredId = Volatile.Read(ref _preferredDeviceId);
+
+            PreferredDeviceLookup<IMMDevice> TryGetPreferred(string targetId)
             {
-                if (hr == E_NOTFOUND)
+                int prefHr = enumerator.GetDevice(targetId, out IMMDevice? prefDevice);
+                if (prefHr < 0 || prefDevice is null)
                 {
-                    _logger.Warning("WasapiCapture", "No default audio capture device is currently available.");
+                    return new PreferredDeviceLookup<IMMDevice>(null, null, $"GetDevice failed (HRESULT=0x{prefHr:X8})");
                 }
-                else
+
+                int stateHr = prefDevice.GetState(out uint state);
+                if (stateHr < 0)
                 {
-                    _logger.Warning("WasapiCapture", $"GetDefaultAudioEndpoint failed (HRESULT=0x{hr:X8}).");
+                    return new PreferredDeviceLookup<IMMDevice>(prefDevice, null, $"GetState failed (HRESULT=0x{stateHr:X8})");
+                }
+
+                if (state != AudioDeviceRoutingPolicy.DeviceStateActive)
+                {
+                    return new PreferredDeviceLookup<IMMDevice>(prefDevice, null, $"device is not active (state=0x{state:X8})");
+                }
+
+                string resolvedId = prefDevice.GetId(out string fetchedId) >= 0 && !string.IsNullOrWhiteSpace(fetchedId)
+                    ? fetchedId
+                    : targetId;
+                return new PreferredDeviceLookup<IMMDevice>(prefDevice, resolvedId, UnavailableReason: null);
+            }
+
+            DefaultDeviceLookup<IMMDevice> TryGetDefault()
+            {
+                int defHr = enumerator.GetDefaultAudioEndpoint(EDataFlow.eCapture, ERole.eConsole, out IMMDevice? defDevice);
+                if (defHr < 0 || defDevice is null)
+                {
+                    if (defHr == E_NOTFOUND)
+                    {
+                        _logger.Warning("WasapiCapture", "No default audio capture device is currently available.");
+                    }
+                    else
+                    {
+                        _logger.Warning("WasapiCapture", $"GetDefaultAudioEndpoint failed (HRESULT=0x{defHr:X8}).");
+                    }
+                    return default;
+                }
+
+                string? defId = defDevice.GetId(out string fetchedId) >= 0 ? fetchedId : null;
+                return new DefaultDeviceLookup<IMMDevice>(defDevice, defId);
+            }
+
+            bool TryOpenDevice(IMMDevice candidate)
+            {
+                IAudioClient? candidateAudioClient = null;
+                IAudioCaptureClient? candidateCaptureClient = null;
+                try
+                {
+                    if (!InitializeAudioClient(candidate, out candidateAudioClient, out AudioResampler? candidateResampler, out bool candidateAutoConvert))
+                    {
+                        return false;
+                    }
+
+                    int setHr = candidateAudioClient!.SetEventHandle(audioHandle);
+                    if (setHr < 0)
+                    {
+                        _logger.Warning("WasapiCapture", $"IAudioClient.SetEventHandle failed (HRESULT=0x{setHr:X8}).");
+                        return false;
+                    }
+
+                    Guid iidCapture = IID_IAudioCaptureClient;
+                    int svcHr = candidateAudioClient.GetService(ref iidCapture, out object capObj);
+                    if (svcHr < 0 || capObj is not IAudioCaptureClient acc)
+                    {
+                        _logger.Warning("WasapiCapture", $"IAudioClient.GetService(IAudioCaptureClient) failed (HRESULT=0x{svcHr:X8}).");
+                        return false;
+                    }
+                    candidateCaptureClient = acc;
+
+                    int startHr = candidateAudioClient.Start();
+                    if (startHr < 0)
+                    {
+                        _logger.Warning("WasapiCapture", $"IAudioClient.Start failed (HRESULT=0x{startHr:X8}).");
+                        return false;
+                    }
+
+                    audioClient = candidateAudioClient;
+                    captureClient = candidateCaptureClient;
+                    resampler = candidateResampler;
+                    autoConvert = candidateAutoConvert;
+                    candidateAudioClient = null;
+                    candidateCaptureClient = null;
+                    return true;
+                }
+                finally
+                {
+                    ReleaseComQuietly(candidateCaptureClient);
+                    ReleaseComQuietly(candidateAudioClient);
+                }
+            }
+
+            EndpointOpenResult<IMMDevice> openResult = AudioDeviceRoutingPolicy.SelectAndOpenEndpoint(
+                preferredId,
+                TryGetPreferred,
+                TryGetDefault,
+                TryOpenDevice,
+                ReleaseComQuietly);
+
+            device = openResult.Device;
+            if (openResult.Outcome == EndpointSelectionOutcome.Unavailable || device is null || audioClient is null || captureClient is null)
+            {
+                if (!string.IsNullOrEmpty(preferredId) && !string.IsNullOrEmpty(openResult.PreferredFailureReason))
+                {
+                    _logger.Warning(
+                        "WasapiCapture",
+                        $"Preferred audio input device '{preferredId}' is unavailable ({openResult.PreferredFailureReason}); System Default fallback also unavailable.");
                 }
                 return false;
             }
 
-            if (device.GetId(out string deviceId) >= 0)
+            if (openResult.Outcome == EndpointSelectionOutcome.OpenedFallbackSystemDefault)
             {
-                Volatile.Write(ref _activeDeviceId, deviceId);
+                _logger.Warning(
+                    "WasapiCapture",
+                    $"Preferred audio input device '{preferredId}' is unavailable ({openResult.PreferredFailureReason}); falling back to System Default.");
             }
 
-            if (!InitializeAudioClient(device, out audioClient, out AudioResampler? resampler, out bool autoConvert))
-            {
-                return false;
-            }
+            string friendlyName = TryReadFriendlyName(device) ?? openResult.DeviceId ?? "unknown";
 
             lock (_sessionLock)
             {
@@ -642,38 +921,25 @@ public sealed class WasapiAudioCapture : IDisposable
             }
 
             IsUsingAutoConvert = autoConvert;
-            hr = audioClient!.SetEventHandle(_audioEvent);
-            if (hr < 0)
-            {
-                _logger.Warning("WasapiCapture", $"IAudioClient.SetEventHandle failed (HRESULT=0x{hr:X8}).");
-                return false;
-            }
-
-            Guid iidCapture = IID_IAudioCaptureClient;
-            hr = audioClient.GetService(ref iidCapture, out object capObj);
-            if (hr < 0 || capObj is not IAudioCaptureClient acc)
-            {
-                _logger.Warning("WasapiCapture", $"IAudioClient.GetService(IAudioCaptureClient) failed (HRESULT=0x{hr:X8}).");
-                return false;
-            }
-            captureClient = acc;
-
-            hr = audioClient.Start();
-            if (hr < 0)
-            {
-                _logger.Warning("WasapiCapture", $"IAudioClient.Start failed (HRESULT=0x{hr:X8}).");
-                return false;
-            }
-
+            Volatile.Write(ref _activeDeviceId, openResult.DeviceId);
+            Volatile.Write(ref _isUsingFallbackDefault, openResult.IsUsingFallbackDefault);
+            Interlocked.Increment(ref _captureSessionCount);
             SetCaptureOpen(true);
             retryBackoffMs = 500;
+
+            string routingMode = openResult.Outcome switch
+            {
+                EndpointSelectionOutcome.OpenedPreferred => "pinned",
+                EndpointSelectionOutcome.OpenedFallbackSystemDefault => "fallback System Default",
+                _ => "System Default",
+            };
             _logger.Info(
                 "WasapiCapture",
                 autoConvert
-                    ? "WASAPI capture opened (16kHz Mono float32 via AUTOCONVERTPCM)."
-                    : $"WASAPI capture opened (device mix {resampler!.InputFormat.SampleRate}Hz/{resampler.InputFormat.Channels}ch/{resampler.InputFormat.Encoding} + resampler).");
+                    ? $"WASAPI capture opened [{routingMode}] '{friendlyName}' (16kHz Mono float32 via AUTOCONVERTPCM)."
+                    : $"WASAPI capture opened [{routingMode}] '{friendlyName}' (device mix {resampler!.InputFormat.SampleRate}Hz/{resampler.InputFormat.Channels}ch/{resampler.InputFormat.Encoding} + resampler).");
 
-            IntPtr[] waitHandles = [_stopEvent, _deviceChangeEvent, _audioEvent, _controlEvent];
+            IntPtr[] waitHandles = [stopHandle, deviceChangeHandle, audioHandle, controlHandle];
 
             while (true)
             {
@@ -715,6 +981,7 @@ public sealed class WasapiAudioCapture : IDisposable
         {
             SetCaptureOpen(false);
             Volatile.Write(ref _activeDeviceId, null);
+            Volatile.Write(ref _isUsingFallbackDefault, false);
             lock (_sessionLock)
             {
                 _activeResampler = null;
@@ -724,18 +991,59 @@ public sealed class WasapiAudioCapture : IDisposable
             {
                 try { audioClient.Stop(); } catch { }
             }
-            if (captureClient is not null)
+            ReleaseComQuietly(captureClient);
+            ReleaseComQuietly(audioClient);
+            ReleaseComQuietly(device);
+        }
+    }
+
+    private static string? TryReadFriendlyName(IMMDevice device)
+    {
+        IPropertyStore? propertyStore = null;
+        try
+        {
+            int hr = device.OpenPropertyStore(STGM_READ, out propertyStore);
+            if (hr < 0 || propertyStore is null)
             {
-                try { Marshal.ReleaseComObject(captureClient); } catch { }
+                return null;
             }
-            if (audioClient is not null)
+
+            PropertyKey key = PKEY_Device_FriendlyName;
+            Win32.PROPVARIANT pv = default;
+            try
             {
-                try { Marshal.ReleaseComObject(audioClient); } catch { }
+                hr = propertyStore.GetValue(ref key, out pv);
+                if (hr >= 0 && pv.vt == VT_LPWSTR && pv.pwszVal != IntPtr.Zero)
+                {
+                    string? name = Marshal.PtrToStringUni(pv.pwszVal);
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        return name.Trim();
+                    }
+                }
             }
-            if (device is not null)
+            finally
             {
-                try { Marshal.ReleaseComObject(device); } catch { }
+                _ = Win32.PropVariantClear(ref pv);
             }
+        }
+        catch
+        {
+            // Fall back to device ID when friendly name property cannot be read.
+        }
+        finally
+        {
+            ReleaseComQuietly(propertyStore);
+        }
+
+        return null;
+    }
+
+    private static void ReleaseComQuietly(object? comObject)
+    {
+        if (comObject is not null)
+        {
+            try { Marshal.ReleaseComObject(comObject); } catch { }
         }
     }
 
@@ -1218,10 +1526,38 @@ public sealed class WasapiAudioCapture : IDisposable
         }
     }
 
-    private bool IsStopSignaled()
+    private static bool IsStopSignaled(IntPtr stopHandle)
     {
-        IntPtr ev = Volatile.Read(ref _stopEvent);
-        return ev == IntPtr.Zero || Win32.WaitForSingleObject(ev, 0) == Win32.WAIT_OBJECT_0;
+        return stopHandle == IntPtr.Zero || Win32.WaitForSingleObject(stopHandle, 0) == Win32.WAIT_OBJECT_0;
+    }
+
+    private static void SignalEvent(SafeWaitHandle? handle)
+    {
+        if (handle is null || handle.IsClosed || handle.IsInvalid)
+        {
+            return;
+        }
+
+        bool addedRef = false;
+        try
+        {
+            handle.DangerousAddRef(ref addedRef);
+            if (addedRef)
+            {
+                Win32.SetEvent(handle.DangerousGetHandle());
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Handle was disposed concurrently during shutdown.
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                handle.DangerousRelease();
+            }
+        }
     }
 
     private static AudioFormatSpec ParseWaveFormat(IntPtr ptr)
@@ -1280,24 +1616,16 @@ public sealed class WasapiAudioCapture : IDisposable
             return;
         }
 
-        IntPtr stopEv = Volatile.Read(ref _stopEvent);
-        if (stopEv != IntPtr.Zero)
-        {
-            Win32.SetEvent(stopEv);
-        }
+        SignalEvent(Volatile.Read(ref _stopEvent));
 
-        bool exited = true;
         if (_captureThread is not null && _captureThread.IsAlive)
         {
-            exited = _captureThread.Join(1500);
+            _captureThread.Join(1500);
         }
 
-        // Only close event handles from Dispose if the capture thread has exited;
-        // otherwise CaptureThreadMain's finally block closes them safely upon unwind.
-        if (exited)
-        {
-            CloseAllEvents();
-        }
+        // SafeWaitHandle defers CloseHandle until all DangerousAddRef holders release,
+        // so disposing here is safe even if the capture thread or a COM callback is unwinding.
+        CloseAllEvents();
     }
 
     private void CloseAllEvents()
@@ -1308,13 +1636,10 @@ public sealed class WasapiAudioCapture : IDisposable
         CloseEvent(ref _controlEvent);
     }
 
-    private static void CloseEvent(ref IntPtr handle)
+    private static void CloseEvent(ref SafeWaitHandle? handle)
     {
-        IntPtr h = Interlocked.Exchange(ref handle, IntPtr.Zero);
-        if (h != IntPtr.Zero)
-        {
-            Win32.CloseHandle(h);
-        }
+        SafeWaitHandle? h = Interlocked.Exchange(ref handle, null);
+        h?.Dispose();
     }
 
     // =========================================================================
@@ -1391,12 +1716,45 @@ public sealed class WasapiAudioCapture : IDisposable
     }
 
     [ComImport]
+    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceCollection
+    {
+        [PreserveSig]
+        int GetCount(out uint pcDevices);
+
+        [PreserveSig]
+        int Item(uint nDevice, out IMMDevice ppDevice);
+    }
+
+    [ComImport]
+    [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyStore
+    {
+        [PreserveSig]
+        int GetCount(out uint cProps);
+
+        [PreserveSig]
+        int GetAt(uint iProp, out PropertyKey pkey);
+
+        [PreserveSig]
+        int GetValue(ref PropertyKey key, out Win32.PROPVARIANT pv);
+
+        [PreserveSig]
+        int SetValue(ref PropertyKey key, ref Win32.PROPVARIANT propvar);
+
+        [PreserveSig]
+        int Commit();
+    }
+
+    [ComImport]
     [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDeviceEnumerator
     {
         [PreserveSig]
-        int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IntPtr ppDevices);
+        int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IMMDeviceCollection ppDevices);
 
         [PreserveSig]
         int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice ppEndpoint);
@@ -1424,7 +1782,7 @@ public sealed class WasapiAudioCapture : IDisposable
             [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
 
         [PreserveSig]
-        int OpenPropertyStore(uint stgmAccess, out IntPtr ppProperties);
+        int OpenPropertyStore(uint stgmAccess, out IPropertyStore ppProperties);
 
         [PreserveSig]
         int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
@@ -1507,63 +1865,74 @@ public sealed class WasapiAudioCapture : IDisposable
     private sealed class DeviceNotificationClient : IMMNotificationClient
     {
         private readonly Func<string?> _getActiveDeviceId;
+        private readonly Func<string> _getPreferredDeviceId;
         private readonly Func<bool> _isCaptureOpen;
+        private readonly Func<bool> _isUsingFallbackDefault;
         private readonly Action<int> _onCaptureDeviceChanged;
 
         public DeviceNotificationClient(
             Func<string?> getActiveDeviceId,
+            Func<string> getPreferredDeviceId,
             Func<bool> isCaptureOpen,
+            Func<bool> isUsingFallbackDefault,
             Action<int> onCaptureDeviceChanged)
         {
             _getActiveDeviceId = getActiveDeviceId;
+            _getPreferredDeviceId = getPreferredDeviceId;
             _isCaptureOpen = isCaptureOpen;
+            _isUsingFallbackDefault = isUsingFallbackDefault;
             _onCaptureDeviceChanged = onCaptureDeviceChanged;
-        }
-
-        private bool ShouldReinitializeForDevice(string? deviceId)
-        {
-            if (!_isCaptureOpen())
-            {
-                return true;
-            }
-
-            string? activeId = _getActiveDeviceId();
-            return !string.IsNullOrEmpty(activeId) &&
-                   string.Equals(activeId, deviceId, StringComparison.OrdinalIgnoreCase);
         }
 
         public int OnDeviceStateChanged(string pwstrDeviceId, uint dwNewState)
         {
-            if (ShouldReinitializeForDevice(pwstrDeviceId))
+            if (AudioDeviceRoutingPolicy.ShouldReinitializeOnDeviceStateChanged(
+                    _isCaptureOpen(),
+                    _getActiveDeviceId(),
+                    _getPreferredDeviceId(),
+                    pwstrDeviceId,
+                    dwNewState))
             {
-                _onCaptureDeviceChanged(0x1);
+                _onCaptureDeviceChanged(DeviceChangeReasonStateChanged);
             }
             return S_OK;
         }
 
         public int OnDeviceAdded(string pwstrDeviceId)
         {
-            if (!_isCaptureOpen())
+            if (AudioDeviceRoutingPolicy.ShouldReinitializeOnDeviceAdded(
+                    _isCaptureOpen(),
+                    _getActiveDeviceId(),
+                    _getPreferredDeviceId(),
+                    pwstrDeviceId))
             {
-                _onCaptureDeviceChanged(0x2);
+                _onCaptureDeviceChanged(DeviceChangeReasonDeviceAdded);
             }
             return S_OK;
         }
 
         public int OnDeviceRemoved(string pwstrDeviceId)
         {
-            if (ShouldReinitializeForDevice(pwstrDeviceId))
+            if (AudioDeviceRoutingPolicy.ShouldReinitializeOnDeviceRemoved(
+                    _isCaptureOpen(),
+                    _getActiveDeviceId(),
+                    pwstrDeviceId))
             {
-                _onCaptureDeviceChanged(0x4);
+                _onCaptureDeviceChanged(DeviceChangeReasonDeviceRemoved);
             }
             return S_OK;
         }
 
         public int OnDefaultDeviceChanged(EDataFlow flow, ERole role, string? pwstrDefaultDeviceId)
         {
-            if (flow == EDataFlow.eCapture && role == ERole.eConsole)
+            bool isCaptureConsoleFlow = flow == EDataFlow.eCapture && role == ERole.eConsole;
+            if (AudioDeviceRoutingPolicy.ShouldReinitializeOnDefaultDeviceChanged(
+                    _isCaptureOpen(),
+                    _getPreferredDeviceId(),
+                    _isUsingFallbackDefault(),
+                    isCaptureConsoleFlow))
             {
-                _onCaptureDeviceChanged(0x8);
+                _onCaptureDeviceChanged(DeviceChangeReasonDefaultChanged);
             }
             return S_OK;
         }

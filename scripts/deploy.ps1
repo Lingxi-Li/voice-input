@@ -319,10 +319,84 @@ function Assert-NoAbsolutePathsInConfigNode {
             if ($AllowAbsoluteModelDir -and $JsonPath -ieq 'model.dir') {
                 return
             }
-            if ([System.IO.Path]::IsPathRooted($strVal)) {
+            if ([System.IO.Path]::IsPathRooted($strVal.Trim())) {
                 throw ('Deployed config.json contains a rooted/absolute path at ''{0}'': {1}' -f $JsonPath, $strVal)
             }
         }
+    }
+}
+
+function Assert-AudioSectionValid {
+    param(
+        [Parameter(Mandatory)][System.Text.Json.Nodes.JsonObject]$ConfigNode,
+        [Parameter(Mandatory)][string]$ConfigPath
+    )
+
+    if (-not $ConfigNode.ContainsKey('audio') -or $null -eq $ConfigNode['audio']) {
+        return
+    }
+
+    $audioNode = $ConfigNode['audio']
+    if ($audioNode -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw "config.json audio section must be a JSON object: $ConfigPath"
+    }
+
+    if (-not $audioNode.ContainsKey('input_device_id') -or $null -eq $audioNode['input_device_id']) {
+        return
+    }
+
+    $deviceNode = $audioNode['input_device_id']
+    $strVal = ''
+    if ($deviceNode -isnot [System.Text.Json.Nodes.JsonValue] -or -not $deviceNode.TryGetValue([ref]$strVal)) {
+        throw "config.json audio.input_device_id must be a JSON string: $ConfigPath"
+    }
+
+    $trimmed = $strVal.Trim()
+    if (-not [string]::IsNullOrWhiteSpace($trimmed) -and [System.IO.Path]::IsPathRooted($trimmed)) {
+        throw ('Deployed config.json contains a rooted/absolute path at ''audio.input_device_id'': {0}' -f $strVal)
+    }
+}
+
+function Read-NormalizedDeployConfig {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$ConfiguredModelDirValue,
+        [switch]$AllowAbsoluteModelDir
+    )
+
+    $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    $node = [System.Text.Json.Nodes.JsonNode]::Parse($raw)
+    if ($null -eq $node -or $node -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw "Invalid JSON object in $Path"
+    }
+
+    $modelNode = $node['model']
+    if ($null -eq $modelNode -or $modelNode -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw "config.json is missing required model section: $Path"
+    }
+
+    Assert-AudioSectionValid -ConfigNode $node -ConfigPath $Path
+
+    $encoderFrontend = if ($null -ne $modelNode['encoder_frontend']) { [string]$modelNode['encoder_frontend'] } else { 'qwen3_asr_encoder_frontend.onnx' }
+    $encoderBackend = if ($null -ne $modelNode['encoder_backend']) { [string]$modelNode['encoder_backend'] } else { 'qwen3_asr_encoder_backend.onnx' }
+    $llmGguf = if ($null -ne $modelNode['llm_gguf']) { [string]$modelNode['llm_gguf'] } else { 'qwen3_asr_llm.gguf' }
+    $modelFiles = @($encoderFrontend, $encoderBackend, $llmGguf)
+    Assert-SafeModelFileNames -FileNames $modelFiles
+
+    $modelNode['dir'] = [System.Text.Json.Nodes.JsonValue]::Create($ConfiguredModelDirValue)
+    $runtimeNode = $node['runtime']
+    if ($null -eq $runtimeNode -or $runtimeNode -isnot [System.Text.Json.Nodes.JsonObject]) {
+        $runtimeNode = [System.Text.Json.Nodes.JsonObject]::new()
+        $node['runtime'] = $runtimeNode
+    }
+    $runtimeNode['llama_bin_dir'] = [System.Text.Json.Nodes.JsonValue]::Create('llama')
+    $runtimeNode['python_executable'] = [System.Text.Json.Nodes.JsonValue]::Create('')
+    $runtimeNode['python_site_packages'] = [System.Text.Json.Nodes.JsonValue]::Create('')
+    Assert-NoAbsolutePathsInConfigNode -Node $node -AllowAbsoluteModelDir:$AllowAbsoluteModelDir
+
+    return [pscustomobject]@{
+        ConfigNode         = $node
+        RequiredModelFiles = $modelFiles
     }
 }
 
@@ -932,23 +1006,6 @@ if (-not (Test-Path -LiteralPath $configReadPath -PathType Leaf)) {
     throw "Configuration file not found: $configReadPath"
 }
 
-$configRaw = [System.IO.File]::ReadAllText($configReadPath, [System.Text.Encoding]::UTF8)
-$configNode = [System.Text.Json.Nodes.JsonNode]::Parse($configRaw)
-if ($null -eq $configNode -or $configNode -isnot [System.Text.Json.Nodes.JsonObject]) {
-    throw "Invalid JSON object in $configReadPath"
-}
-
-$modelNode = $configNode['model']
-if ($null -eq $modelNode -or $modelNode -isnot [System.Text.Json.Nodes.JsonObject]) {
-    throw "config.json is missing required model section: $configReadPath"
-}
-
-$encoderFrontend = if ($null -ne $modelNode['encoder_frontend']) { [string]$modelNode['encoder_frontend'] } else { 'qwen3_asr_encoder_frontend.onnx' }
-$encoderBackend = if ($null -ne $modelNode['encoder_backend']) { [string]$modelNode['encoder_backend'] } else { 'qwen3_asr_encoder_backend.onnx' }
-$llmGguf = if ($null -ne $modelNode['llm_gguf']) { [string]$modelNode['llm_gguf'] } else { 'qwen3_asr_llm.gguf' }
-$requiredModelFiles = @($encoderFrontend, $encoderBackend, $llmGguf)
-Assert-SafeModelFileNames -FileNames $requiredModelFiles
-
 $explicitModelDir = $PSBoundParameters.ContainsKey('ModelDir') -and -not [string]::IsNullOrWhiteSpace($ModelDir)
 $explicitModelSource = $PSBoundParameters.ContainsKey('ModelSourceDir') -and -not [string]::IsNullOrWhiteSpace($ModelSourceDir)
 $explicitLlamaSource = $PSBoundParameters.ContainsKey('LlamaSourceDir') -and -not [string]::IsNullOrWhiteSpace($LlamaSourceDir)
@@ -965,17 +1022,10 @@ if ($explicitModelDir) {
     $configuredModelDirValue = $defaultRelativeModelDir
 }
 
-# Validate proposed config portability in memory before stopping anything or mutating disk.
-$modelNode['dir'] = [System.Text.Json.Nodes.JsonValue]::Create($configuredModelDirValue)
-$runtimeNode = $configNode['runtime']
-if ($null -eq $runtimeNode -or $runtimeNode -isnot [System.Text.Json.Nodes.JsonObject]) {
-    $runtimeNode = [System.Text.Json.Nodes.JsonObject]::new()
-    $configNode['runtime'] = $runtimeNode
-}
-$runtimeNode['llama_bin_dir'] = [System.Text.Json.Nodes.JsonValue]::Create('llama')
-$runtimeNode['python_executable'] = [System.Text.Json.Nodes.JsonValue]::Create('')
-$runtimeNode['python_site_packages'] = [System.Text.Json.Nodes.JsonValue]::Create('')
-Assert-NoAbsolutePathsInConfigNode -Node $configNode -AllowAbsoluteModelDir:$allowAbsoluteModelDir
+# Validate proposed config portability and schema in memory before stopping anything or mutating disk.
+$preflightConfig = Read-NormalizedDeployConfig -Path $configReadPath -ConfiguredModelDirValue $configuredModelDirValue -AllowAbsoluteModelDir:$allowAbsoluteModelDir
+$configNode = $preflightConfig.ConfigNode
+$requiredModelFiles = @($preflightConfig.RequiredModelFiles)
 
 $targetModelDir = Resolve-ConfigPath -RawPath $configuredModelDirValue -BaseDir $resolvedDeployDir
 $llamaDestDir = Join-Path $resolvedDeployDir 'llama'
@@ -1099,9 +1149,14 @@ if ($ValidateOnly) {
 
 $targetLock = Enter-TargetDirectoryLock -TargetDir $resolvedDeployDir
 try {
-    # 2. Stop any running VoiceInput.exe instance in DeployDir before mutating runtime files.
+    # 2. Stop any running VoiceInput.exe instance in DeployDir before mutating runtime files,
+    #    then reload config.json under the target lock so any tray-saved audio.input_device_id
+    #    written right before shutdown is not overwritten by the pre-stop snapshot.
     $stoppedPids = @(Stop-VoiceInputInstances -TargetDir $resolvedDeployDir)
     $wasRunning = $stoppedPids.Count -gt 0
+
+    $postStopConfig = Read-NormalizedDeployConfig -Path $configPath -ConfiguredModelDirValue $configuredModelDirValue -AllowAbsoluteModelDir:$allowAbsoluteModelDir
+    $configNode = $postStopConfig.ConfigNode
 
     # 3. Sync only the 5 locked runtime dependencies into <DeployDir>\.venv (excluding dev deps like pytest),
     #    and eagerly validate CPython + site-packages resolution while keeping config.json portable.

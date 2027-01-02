@@ -29,7 +29,7 @@ REQUIRED_MODEL_FILES = (
 )
 
 
-def _run_pwsh(script: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_pwsh(script: Path, args: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["pwsh", "-NoProfile", "-File", str(script), *args],
         cwd=str(REPO_ROOT),
@@ -37,7 +37,7 @@ def _run_pwsh(script: Path, args: list[str]) -> subprocess.CompletedProcess[str]
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=60,
+        timeout=timeout,
     )
 
 
@@ -200,3 +200,130 @@ def test_build_fails_closed_when_target_exe_is_locked(tmp_path: Path) -> None:
     assert res.returncode != 0
     assert "Timed out waiting for file locks" in (res.stderr + res.stdout)
     assert (bundle / "pyproject.toml").is_file()
+
+
+def test_deploy_preflight_allows_wasapi_input_device_id_and_rejects_rooted_device_id(tmp_path: Path) -> None:
+    llama_src = tmp_path / "llama_src"
+    model_src = tmp_path / "model_src"
+    _populate_files(llama_src, REQUIRED_LLAMA_DLLS)
+    _populate_files(model_src, REQUIRED_MODEL_FILES)
+
+    wasapi_id = "{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}"
+    bundle_ok = tmp_path / "bundle_ok"
+    _make_dummy_staged_bundle(bundle_ok, config_override={"audio": {"input_device_id": wasapi_id}})
+
+    res_ok = _run_pwsh(
+        DEPLOY_SCRIPT,
+        ["-DeployDir", str(bundle_ok), "-LlamaSourceDir", str(llama_src), "-ModelSourceDir", str(model_src), "-ValidateOnly"],
+    )
+    assert res_ok.returncode == 0, res_ok.stderr + res_ok.stdout
+
+    bundle_bad = tmp_path / "bundle_bad"
+    _make_dummy_staged_bundle(bundle_bad, config_override={"audio": {"input_device_id": r"C:\not-a-wasapi-id"}})
+    res_bad = _run_pwsh(
+        DEPLOY_SCRIPT,
+        ["-DeployDir", str(bundle_bad), "-LlamaSourceDir", str(llama_src), "-ModelSourceDir", str(model_src), "-ValidateOnly"],
+    )
+    assert res_bad.returncode != 0
+    assert "rooted/absolute path" in (res_bad.stderr + res_bad.stdout)
+
+    # Whitespace-prefixed rooted path must also fail preflight before C# trims it.
+    bundle_ws_bad = tmp_path / "bundle_ws_bad"
+    _make_dummy_staged_bundle(bundle_ws_bad, config_override={"audio": {"input_device_id": r"  C:\not-a-wasapi-id  "}})
+    res_ws_bad = _run_pwsh(
+        DEPLOY_SCRIPT,
+        ["-DeployDir", str(bundle_ws_bad), "-LlamaSourceDir", str(llama_src), "-ModelSourceDir", str(model_src), "-ValidateOnly"],
+    )
+    assert res_ws_bad.returncode != 0
+    assert "rooted/absolute path" in (res_ws_bad.stderr + res_ws_bad.stdout)
+
+    # Non-string audio.input_device_id and non-object audio section must fail preflight cleanly.
+    bundle_non_str = tmp_path / "bundle_non_str"
+    _make_dummy_staged_bundle(bundle_non_str, config_override={"audio": {"input_device_id": 12345}})
+    res_non_str = _run_pwsh(
+        DEPLOY_SCRIPT,
+        ["-DeployDir", str(bundle_non_str), "-LlamaSourceDir", str(llama_src), "-ModelSourceDir", str(model_src), "-ValidateOnly"],
+    )
+    assert res_non_str.returncode != 0
+    assert "must be a JSON string" in (res_non_str.stderr + res_non_str.stdout)
+
+    bundle_bad_section = tmp_path / "bundle_bad_section"
+    _make_dummy_staged_bundle(bundle_bad_section, config_override={"audio": "invalid"})
+    res_bad_section = _run_pwsh(
+        DEPLOY_SCRIPT,
+        ["-DeployDir", str(bundle_bad_section), "-LlamaSourceDir", str(llama_src), "-ModelSourceDir", str(model_src), "-ValidateOnly"],
+    )
+    assert res_bad_section.returncode != 0
+    assert "must be a JSON object" in (res_bad_section.stderr + res_bad_section.stdout)
+
+
+def test_build_aborts_without_losing_config_on_malformed_existing_config(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    _make_dummy_staged_bundle(bundle)
+    bad_text = "{ invalid json"
+    (bundle / "config.json").write_text(bad_text, encoding="utf-8")
+
+    res = _run_pwsh(BUILD_SCRIPT, ["-OutputDir", str(bundle)])
+    assert res.returncode != 0
+    # Existing config.json and bundle files remain untouched on fail-closed read error.
+    assert (bundle / "config.json").read_text(encoding="utf-8") == bad_text
+    assert (bundle / "VoiceInput.exe").is_file()
+
+
+def test_build_preserves_existing_config_when_dotnet_publish_fails(tmp_path: Path) -> None:
+    import os
+
+    bundle = tmp_path / "bundle"
+    wasapi_id = "{0.0.1.00000000}.{12345678-1234-1234-1234-123456789abc}"
+    _make_dummy_staged_bundle(bundle, config_override={"audio": {"input_device_id": wasapi_id}})
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    (fake_bin / "dotnet.cmd").write_text("@echo simulated publish failure 1>&2\r\n@exit /b 1\r\n", encoding="ascii")
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+
+    res = subprocess.run(
+        ["pwsh", "-NoProfile", "-File", str(BUILD_SCRIPT), "-OutputDir", str(bundle)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=60,
+    )
+    assert res.returncode != 0
+    assert "dotnet publish failed" in (res.stderr + res.stdout)
+    # Existing config.json and its saved audio.input_device_id must survive a failed publish.
+    surviving = json.loads((bundle / "config.json").read_text(encoding="utf-8"))
+    assert surviving["audio"]["input_device_id"] == wasapi_id
+
+
+def test_build_preserves_input_device_id_inplace_and_resets_on_clean(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    wasapi_id = "{0.0.1.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"
+    _make_dummy_staged_bundle(
+        bundle,
+        config_override={
+            "audio": {"input_device_id": wasapi_id},
+            "hotkey": {"hold_threshold_sec": 0.99},
+        },
+    )
+
+    # In-place build (without -Clean or -PreserveConfig) refreshes repo defaults while carrying over audio.input_device_id.
+    res_inplace = _run_pwsh(BUILD_SCRIPT, ["-OutputDir", str(bundle)], timeout=180)
+    assert res_inplace.returncode == 0, res_inplace.stderr + res_inplace.stdout
+    assert "Preserved existing audio.input_device_id" in res_inplace.stdout
+
+    cfg_after_inplace = json.loads((bundle / "config.json").read_text(encoding="utf-8"))
+    assert cfg_after_inplace["audio"]["input_device_id"] == wasapi_id
+    assert cfg_after_inplace["hotkey"]["hold_threshold_sec"] == 0.3
+
+    # Clean build resets config.json back to default empty input_device_id.
+    res_clean = _run_pwsh(BUILD_SCRIPT, ["-OutputDir", str(bundle), "-Clean"], timeout=180)
+    assert res_clean.returncode == 0, res_clean.stderr + res_clean.stdout
+
+    cfg_after_clean = json.loads((bundle / "config.json").read_text(encoding="utf-8"))
+    assert cfg_after_clean["audio"]["input_device_id"] == ""

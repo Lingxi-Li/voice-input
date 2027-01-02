@@ -25,9 +25,8 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly ContextMenuStrip _menu;
 
     private readonly ToolStripMenuItem _statusItem;
+    private readonly ToolStripMenuItem _inputDeviceMenuItem;
     private readonly ToolStripMenuItem _reloadHotwordsItem;
-    private readonly ToolStripMenuItem _restartWorkerItem;
-    private readonly ToolStripMenuItem _toggleWorkerItem;
     private readonly ToolStripMenuItem _openConfigItem;
     private readonly ToolStripMenuItem _exitItem;
 
@@ -56,9 +55,10 @@ public sealed class TrayApplicationContext : ApplicationContext
         _icons = new TrayIconSet();
 
         _statusItem = new ToolStripMenuItem("Status: Starting") { Enabled = false };
+        _inputDeviceMenuItem = new ToolStripMenuItem("Input Device");
+        _inputDeviceMenuItem.DropDownItems.Add(new ToolStripMenuItem("Loading...") { Enabled = false });
+        _inputDeviceMenuItem.DropDownOpening += OnInputDeviceMenuOpening;
         _reloadHotwordsItem = new ToolStripMenuItem("Reload Hotwords & Rules", null, OnReloadHotwordsClicked) { Enabled = false };
-        _restartWorkerItem = new ToolStripMenuItem("Restart Worker", null, OnRestartWorkerClicked);
-        _toggleWorkerItem = new ToolStripMenuItem("Stop Worker", null, OnToggleWorkerClicked);
         _openConfigItem = new ToolStripMenuItem("Open Config Folder", null, OnOpenConfigFolderClicked);
         _exitItem = new ToolStripMenuItem("Exit", null, OnExitClicked);
 
@@ -67,9 +67,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         [
             _statusItem,
             new ToolStripSeparator(),
+            _inputDeviceMenuItem,
             _reloadHotwordsItem,
-            _restartWorkerItem,
-            _toggleWorkerItem,
             _openConfigItem,
             new ToolStripSeparator(),
             _exitItem,
@@ -90,7 +89,8 @@ public sealed class TrayApplicationContext : ApplicationContext
             _config.Hotkey.HoldThresholdSec,
             OnAudioChunkReady,
             _logger,
-            onSessionFinished: OnAudioSessionFinalized);
+            onSessionFinished: OnAudioSessionFinalized,
+            preferredDeviceId: _config.Audio.InputDeviceId);
 
         _keyboardHook = LowLevelKeyboardHook.Create(
             _config.Hotkey.HoldThresholdSec,
@@ -389,8 +389,111 @@ public sealed class TrayApplicationContext : ApplicationContext
             _notifyIcon.Text = $"Voice Input - {label}";
             _statusItem.Text = $"Status: {label}";
             _reloadHotwordsItem.Enabled = _worker.State == WorkerState.Ready;
-            _toggleWorkerItem.Text = _worker.State == WorkerState.Stopped ? "Start Worker" : "Stop Worker";
         }, null);
+    }
+
+    private void OnInputDeviceMenuOpening(object? sender, EventArgs e)
+    {
+        if (Volatile.Read(ref _exiting) != 0)
+        {
+            return;
+        }
+
+        ClearInputDeviceMenuItems();
+
+        IReadOnlyList<AudioInputDeviceInfo> devices = WasapiAudioCapture.EnumerateActiveInputDevices(_logger);
+        string preferredId = _audioCapture.PreferredDeviceId;
+        bool isUsingFallback = _audioCapture.IsUsingFallbackDefault;
+        bool isCaptureOpen = _audioCapture.IsCaptureOpen;
+        AudioInputDeviceInfo? defaultDevice = devices.FirstOrDefault(static d => d.IsSystemDefault);
+
+        string defaultLabel = defaultDevice is not null
+            ? $"System Default ({EscapeMenuText(defaultDevice.FriendlyName)})"
+            : "System Default (No device)";
+
+        var systemDefaultItem = new ToolStripMenuItem(defaultLabel)
+        {
+            Checked = string.IsNullOrEmpty(preferredId),
+        };
+        systemDefaultItem.Click += (_, _) => SelectInputDevice(string.Empty, "System Default");
+        _inputDeviceMenuItem.DropDownItems.Add(systemDefaultItem);
+
+        bool preferredMissing = !string.IsNullOrEmpty(preferredId) &&
+                                !devices.Any(d => string.Equals(d.Id, preferredId, StringComparison.OrdinalIgnoreCase));
+
+        if (devices.Count > 0 || preferredMissing)
+        {
+            _inputDeviceMenuItem.DropDownItems.Add(new ToolStripSeparator());
+        }
+
+        if (preferredMissing)
+        {
+            string unavailableLabel = isUsingFallback || (defaultDevice is not null && isCaptureOpen)
+                ? "Saved Device (Unavailable - using System Default)"
+                : "Saved Device (Unavailable)";
+            _inputDeviceMenuItem.DropDownItems.Add(new ToolStripMenuItem(unavailableLabel)
+            {
+                Enabled = false,
+                Checked = true,
+            });
+        }
+
+        foreach (AudioInputDeviceInfo device in devices)
+        {
+            AudioInputDeviceInfo captured = device;
+            bool isSelected = string.Equals(preferredId, captured.Id, StringComparison.OrdinalIgnoreCase);
+            string itemLabel = isSelected && isUsingFallback
+                ? $"{EscapeMenuText(captured.FriendlyName)} (Unavailable - using System Default)"
+                : EscapeMenuText(captured.FriendlyName);
+            var item = new ToolStripMenuItem(itemLabel)
+            {
+                Checked = isSelected,
+            };
+            item.Click += (_, _) => SelectInputDevice(captured.Id, captured.FriendlyName);
+            _inputDeviceMenuItem.DropDownItems.Add(item);
+        }
+    }
+
+    private void SelectInputDevice(string deviceId, string displayName)
+    {
+        if (Volatile.Read(ref _exiting) != 0)
+        {
+            return;
+        }
+
+        _logger.Info(
+            "TrayApp",
+            string.IsNullOrEmpty(deviceId)
+                ? "Selected audio input device: System Default."
+                : $"Selected audio input device: '{displayName}'.");
+        _audioCapture.SetPreferredDeviceId(deviceId);
+
+        if (!string.IsNullOrWhiteSpace(_config.ConfigPath))
+        {
+            try
+            {
+                AppConfig.SaveInputDeviceId(_config.ConfigPath, deviceId);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning("TrayApp", $"Failed to save audio.input_device_id to config.json ({ex.GetType().Name}).");
+            }
+        }
+    }
+
+    private void ClearInputDeviceMenuItems()
+    {
+        while (_inputDeviceMenuItem.DropDownItems.Count > 0)
+        {
+            ToolStripItem item = _inputDeviceMenuItem.DropDownItems[0];
+            _inputDeviceMenuItem.DropDownItems.RemoveAt(0);
+            item.Dispose();
+        }
+    }
+
+    private static string EscapeMenuText(string text)
+    {
+        return text.Replace("&", "&&", StringComparison.Ordinal);
     }
 
     private void OnReloadHotwordsClicked(object? sender, EventArgs e)
@@ -409,44 +512,6 @@ public sealed class TrayApplicationContext : ApplicationContext
             finally
             {
                 RefreshTrayStatus();
-            }
-        });
-    }
-
-    private void OnRestartWorkerClicked(object? sender, EventArgs e)
-    {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _worker.RestartAsync(_appCts.Token).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger.Warning("TrayApp", $"Restart worker failed: {ex.GetType().Name}");
-            }
-        });
-    }
-
-    private void OnToggleWorkerClicked(object? sender, EventArgs e)
-    {
-        bool shouldStart = _worker.State == WorkerState.Stopped;
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                if (shouldStart)
-                {
-                    await _worker.StartAsync(_appCts.Token).ConfigureAwait(false);
-                }
-                else
-                {
-                    await _worker.StopAsync().ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.Warning("TrayApp", $"Toggle worker failed: {ex.GetType().Name}");
             }
         });
     }
@@ -514,6 +579,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         if (disposing)
         {
             SystemEvents.SessionEnding -= OnSessionEnding;
+            _inputDeviceMenuItem.DropDownOpening -= OnInputDeviceMenuOpening;
+            ClearInputDeviceMenuItems();
             _keyboardHook.Dispose();
             _keyboardStateMachine.Dispose();
             _audioCapture.Dispose();

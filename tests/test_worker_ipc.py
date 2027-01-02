@@ -12,7 +12,15 @@ from pathlib import Path
 
 import numpy as np
 
-from worker.config import LoggingConfig, ModelConfig, PostprocessConfig, RuntimeConfig, SegmentationConfig, WorkerConfig
+from worker.config import (
+    LoggingConfig,
+    ModelConfig,
+    PostprocessConfig,
+    RuntimeConfig,
+    SegmentationConfig,
+    WorkerConfig,
+    load_config,
+)
 from worker.constants import AudioFormat
 from worker.ipc import (
     ErrorCode,
@@ -97,6 +105,22 @@ def _start_worker_pair(config: WorkerConfig, engine: _MockASREngine):
     t.start()
     server.wait_for_client(timeout_sec=5.0)
     return server, t, exit_codes
+
+
+def test_worker_load_config_ignores_audio_section_cleanly(tmp_path: Path) -> None:
+    """Verify worker.config.load_config cleanly ignores the front-end audio section."""
+    repo_cfg = load_config(REPO_ROOT / "config.json")
+    assert repo_cfg.logging.level == "INFO"
+
+    custom_cfg_path = tmp_path / "config.json"
+    raw = (REPO_ROOT / "config.json").read_text(encoding="utf-8")
+    custom_cfg_path.write_text(
+        raw.replace('"input_device_id": ""', '"input_device_id": "{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}"'),
+        encoding="utf-8",
+    )
+    loaded = load_config(custom_cfg_path)
+    assert loaded.model.n_ctx == repo_cfg.model.n_ctx
+    assert loaded.segmentation.seg_duration_sec == repo_cfg.segmentation.seg_duration_sec
 
 
 def test_named_pipe_server_enforces_current_user_only_dacl() -> None:

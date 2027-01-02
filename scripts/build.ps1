@@ -12,8 +12,10 @@
 
     When rebuilding in-place into an existing directory (such as dist\voice-input), any
     running VoiceInput.exe instance from that directory is stopped cleanly by PID first, stale
-    root-level build artifacts are removed, and heavy deployed runtime directories (models\,
-    .venv\, llama\, logs\) are preserved by default unless -Clean is specified.
+    root-level build artifacts are removed, heavy deployed runtime directories (models\,
+    .venv\, llama\, logs\) are preserved, and any existing non-empty audio.input_device_id in
+    OutputDir\config.json is carried over into the newly staged config.json by default unless
+    -Clean is specified.
 
 .PARAMETER OutputDir
     Target directory for the staged release bundle. Defaults to <repo>\dist\voice-input.
@@ -476,6 +478,89 @@ function Copy-WorkerSource {
     }
 }
 
+function Get-SavedInputDeviceId {
+    param([Parameter(Mandatory)][string]$ConfigPath)
+
+    $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+    $root = [System.Text.Json.Nodes.JsonNode]::Parse($raw)
+    if ($null -eq $root -or $root -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw "Existing config.json does not contain a root JSON object: $ConfigPath (fix it or rerun with -Clean)"
+    }
+
+    if (-not $root.ContainsKey('audio') -or $null -eq $root['audio']) {
+        return $null
+    }
+
+    $audioNode = $root['audio']
+    if ($audioNode -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw "Existing config.json audio section must be a JSON object: $ConfigPath (fix it or rerun with -Clean)"
+    }
+
+    if (-not $audioNode.ContainsKey('input_device_id') -or $null -eq $audioNode['input_device_id']) {
+        return $null
+    }
+
+    $deviceNode = $audioNode['input_device_id']
+    $value = ''
+    if ($deviceNode -isnot [System.Text.Json.Nodes.JsonValue] -or -not $deviceNode.TryGetValue([ref]$value)) {
+        throw "Existing config.json audio.input_device_id must be a JSON string: $ConfigPath (fix it or rerun with -Clean)"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        return $null
+    }
+
+    $trimmed = $value.Trim()
+    if ([System.IO.Path]::IsPathRooted($trimmed)) {
+        throw ('Existing config.json contains a rooted path in audio.input_device_id: {0} (fix it or rerun with -Clean)' -f $value)
+    }
+
+    return $trimmed
+}
+
+function Copy-ConfigFileAtomic {
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$DestinationPath,
+        [string]$InputDeviceId
+    )
+
+    $tempPath = '{0}.voice-input-tmp.{1}' -f $DestinationPath, [Guid]::NewGuid().ToString('N')
+    try {
+        if ([string]::IsNullOrWhiteSpace($InputDeviceId)) {
+            Copy-Item -LiteralPath $SourcePath -Destination $tempPath -Force
+        } else {
+            $raw = [System.IO.File]::ReadAllText($SourcePath, [System.Text.Encoding]::UTF8)
+            $root = [System.Text.Json.Nodes.JsonNode]::Parse($raw)
+            if ($null -eq $root -or $root -isnot [System.Text.Json.Nodes.JsonObject]) {
+                throw "Invalid JSON object in $SourcePath"
+            }
+
+            $audioNode = $root['audio']
+            if ($null -eq $audioNode -or $audioNode -isnot [System.Text.Json.Nodes.JsonObject]) {
+                $audioNode = [System.Text.Json.Nodes.JsonObject]::new()
+                $root['audio'] = $audioNode
+            }
+            $audioNode['input_device_id'] = [System.Text.Json.Nodes.JsonValue]::Create($InputDeviceId)
+
+            $jsonOptions = [System.Text.Json.JsonSerializerOptions]::new()
+            $jsonOptions.WriteIndented = $true
+            $jsonOptions.Encoder = [System.Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping
+            $updatedJson = $root.ToJsonString($jsonOptions) + [Environment]::NewLine
+
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText($tempPath, $updatedJson, $utf8NoBom)
+        }
+
+        Move-Item -LiteralPath $tempPath -Destination $DestinationPath -Force
+    } catch {
+        if (Test-Path -LiteralPath $tempPath -PathType Leaf) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
 $repoRoot = Resolve-FullPath (Split-Path -Parent $PSScriptRoot)
 $csprojPath = Join-Path $repoRoot 'src\VoiceInput\VoiceInput.csproj'
 
@@ -500,12 +585,21 @@ try {
     Write-Host "Building voice-input Option B bundle ($Configuration) -> $resolvedOutputDir"
 
     $keptRuntimeDirs = @()
+    $preservedInputDeviceId = $null
     if ($Clean -or -not (Test-Path -LiteralPath $resolvedOutputDir)) {
         if (Test-Path -LiteralPath $resolvedOutputDir) {
             Remove-Item -LiteralPath $resolvedOutputDir -Recurse -Force
         }
         $null = New-Item -ItemType Directory -Path $resolvedOutputDir -Force
     } else {
+        if (-not $PreserveConfig) {
+            $existingConfigPath = Join-Path $resolvedOutputDir 'config.json'
+            if (Test-Path -LiteralPath $existingConfigPath -PathType Leaf) {
+                Assert-NoReparsePoint -TargetPath $existingConfigPath
+                $preservedInputDeviceId = Get-SavedInputDeviceId -ConfigPath $existingConfigPath
+            }
+        }
+
         $existingEntries = @(Get-ChildItem -LiteralPath $resolvedOutputDir -Force)
         foreach ($entry in $existingEntries) {
             if ($entry.PSIsContainer -and $preservedRuntimeDirNames -contains $entry.Name.ToLowerInvariant()) {
@@ -514,15 +608,16 @@ try {
                 continue
             }
 
-            if ($PreserveConfig) {
-                if (-not $entry.PSIsContainer -and $entry.Name -ieq 'config.json') {
-                    Assert-NoReparsePoint -TargetPath $entry.FullName
-                    continue
-                }
-                if ($entry.PSIsContainer -and $entry.Name -ieq 'config') {
-                    Assert-NoReparsePoint -TargetPath $entry.FullName
-                    continue
-                }
+            if (-not $entry.PSIsContainer -and $entry.Name -ieq 'config.json') {
+                # Keep existing config.json intact on disk until publish and staging succeed so
+                # a failed build never loses the locally saved audio.input_device_id.
+                Assert-NoReparsePoint -TargetPath $entry.FullName
+                continue
+            }
+
+            if ($PreserveConfig -and $entry.PSIsContainer -and $entry.Name -ieq 'config') {
+                Assert-NoReparsePoint -TargetPath $entry.FullName
+                continue
             }
 
             Remove-Item -LiteralPath $entry.FullName -Recurse -Force
@@ -587,8 +682,16 @@ try {
             throw "Required release file is missing: $srcPath"
         }
         $destPath = Join-Path $resolvedOutputDir $fileName
-        if ($PreserveConfig -and $fileName -ieq 'config.json' -and (Test-Path -LiteralPath $destPath -PathType Leaf)) {
-            Write-Host "Preserving existing $destPath"
+        if ($fileName -ieq 'config.json') {
+            if ($PreserveConfig -and (Test-Path -LiteralPath $destPath -PathType Leaf)) {
+                Write-Host "Preserving existing $destPath"
+                continue
+            }
+
+            Copy-ConfigFileAtomic -SourcePath $srcPath -DestinationPath $destPath -InputDeviceId $preservedInputDeviceId
+            if (-not [string]::IsNullOrWhiteSpace($preservedInputDeviceId)) {
+                Write-Host "Preserved existing audio.input_device_id in $destPath"
+            }
             continue
         }
         Copy-Item -LiteralPath $srcPath -Destination $destPath -Force
